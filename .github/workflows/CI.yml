@@ -65,7 +65,7 @@ jobs:
       - name: Clippy
         run: cargo clippy
       - name: Install cargo-binstall
-        uses: cargo-bins/cargo-binstall@eb767c8a6ccf6052ec83385229987e60bebb27cd # main
+        uses: cargo-bins/cargo-binstall@fb99082a56c1fcf7529006957de42ac569334a6e # main
       - name: Install cargo-shear
         run: cargo binstall --no-confirm cargo-shear
       - name: Check for unused dependencies
