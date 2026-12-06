@@ -553,6 +553,16 @@ mod tests {
     }
 
     #[test]
+    fn rejects_a_bracket_closing_a_large_object() {
+        let value = "x".repeat(5 << 20);
+        let valid = format!(r#"{{"versions":{{"a":"{value}" }}}}"#);
+        assert!(Doc::build(valid.as_bytes()).is_ok());
+        let invalid = format!(r#"{{"versions":{{"a":"{value}" ]}}"#);
+        assert!(Doc::build_fast(invalid.as_bytes()).is_none());
+        assert!(Doc::build(invalid.as_bytes()).is_err());
+    }
+
+    #[test]
     fn splits_objects_larger_than_the_scan_window() {
         let large = |n: usize| {
             let mut object = String::from("{");
@@ -670,7 +680,8 @@ mod tests {
         assert!(Doc::build_fast(&base).is_some());
         assert!(accepts_with_chunks(&base, 7, 3));
 
-        // Insert or delete punctuation at random positions (xorshift, fixed seed).
+        // Insert, delete or replace punctuation at random positions (xorshift,
+        // fixed seed).
         let mut seed = 0x9e37_79b9_7f4a_7c15u64;
         let mut next = |n: usize| {
             seed ^= seed << 13;
@@ -683,10 +694,13 @@ mod tests {
             let mut data = base.clone();
             for _ in 0..1 + next(3) {
                 let at = next(data.len());
-                if next(2) == 0 {
-                    data.remove(at);
-                } else {
-                    data.insert(at, PUNCTUATION[next(PUNCTUATION.len())]);
+                let byte = PUNCTUATION[next(PUNCTUATION.len())];
+                match next(3) {
+                    0 => {
+                        data.remove(at);
+                    }
+                    1 => data.insert(at, byte),
+                    _ => data[at] = byte,
                 }
             }
             let valid = sonic_rs::from_slice::<IgnoredAny>(&data).is_ok();

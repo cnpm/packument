@@ -462,6 +462,10 @@ pub(crate) fn scan_object_chunks(
         group_start = group_end;
     }
     let close = close?;
+    // The chunks count `]` as a close too, and no span covers this byte.
+    if data[close] != b'}' {
+        return None;
+    }
 
     // Separators alternate `:` `,` `:` ... `:` for non-empty objects.
     let trim = |mut a: usize, mut b: usize| {
@@ -606,5 +610,18 @@ mod tests {
         par_matches_sequential(br#"{"a":"\\"}"#, 0);
         assert!(scan_object_par(br#"{"a"}"#, 0).is_none());
         assert!(scan_object_par(br#"{"a":1"#, 0).is_none());
+    }
+
+    #[test]
+    fn parallel_scan_requires_a_closing_brace() {
+        for data in [
+            &br#"{"a":"x" ]"#[..],
+            br#"{ ]"#,
+            br#"{"a":{"b":1}]"#,
+            br#"{"a":"x" ]}"#,
+        ] {
+            assert!(scan_object(data, 0).is_none());
+            par_matches_sequential(data, 0);
+        }
     }
 }

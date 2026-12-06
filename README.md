@@ -63,6 +63,8 @@ const versions = pkg.versions
 console.log(versions)
 ```
 
+`Package` reads `buffer` in place and caches byte offsets into it, so do not modify `buffer` while the `Package` is in use.
+
 ### Single-Pass Metadata Extraction (`getMetaInfo`)
 
 When you need multiple top-level fields at once, `getMetaInfo()` extracts them all in a single pass through the JSON document. It avoids a separate top-level lookup for each field. The performance benefit depends on the fields and document size.
