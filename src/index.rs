@@ -145,7 +145,7 @@ impl Spans {
         Some(end)
     }
 
-    /// Adds consecutive entries of one object, grouped into runs of about
+    /// Adds consecutive entries of one object, grouped into runs of less than
     /// `BATCH_BYTES`. The separators between runs are whitespace and one
     /// comma, and the separator between a key and its value is whitespace
     /// and one colon, which the scanners guarantee.
@@ -160,23 +160,19 @@ impl Spans {
                 entry.start as usize,
                 entry.end as usize,
             );
-            // Validate a large entry in place: a run is copied into
-            // `OBJECT_BUFFER`, which keeps its capacity.
+            // A run is copied into `OBJECT_BUFFER`, which keeps its capacity,
+            // so a run ends before it reaches `BATCH_BYTES`, separators
+            // included, and a large entry is validated in place.
+            if run.is_some_and(|(first, _)| end - first >= BATCH_BYTES) {
+                let (first, last) = run.take().unwrap();
+                self.push_span(first, last, true);
+            }
             if end - key_start >= BATCH_BYTES {
-                if let Some((first, last)) = run.take() {
-                    self.push_span(first, last, true);
-                }
                 self.push(key_start, entry.key_end as usize);
                 self.push(start, end);
                 continue;
             }
-            let first = run.map_or(key_start, |(first, _)| first);
-            if end - first >= BATCH_BYTES {
-                self.push_span(first, end, true);
-                run = None;
-            } else {
-                run = Some((first, end));
-            }
+            run = Some((run.map_or(key_start, |(first, _)| first), end));
         }
         if let Some((first, last)) = run {
             self.push_span(first, last, true);
@@ -604,6 +600,29 @@ mod tests {
         for invalid in [
             data.replacen("rrrr", "r\\qr", 1),
             data.replacen(r#""readme":"#, r#""readme"::"#, 1),
+        ] {
+            assert!(Doc::build_fast(invalid.as_bytes()).is_none());
+        }
+    }
+
+    #[test]
+    fn copies_no_run_with_a_large_gap() {
+        let gap = " \n\t\r".repeat(256 * 1024);
+        let data = format!(r#"{{"versions":{{"a":1,{gap}"b":2{gap},"c":3}}}}"#);
+        let mut spans = Spans::default();
+        let doc = Doc::scan(data.as_bytes(), &mut spans).unwrap();
+        let Versions::Object(entries) = &doc.versions else {
+            panic!("versions should be an object")
+        };
+        assert_eq!(entries.len(), 3);
+        assert!(spans
+            .spans
+            .iter()
+            .all(|span| !span.entries || ((span.end - span.start) as usize) < BATCH_BYTES));
+        assert!(spans.validate(data.as_bytes()));
+        for invalid in [
+            data.replacen(" \n", " x", 1),
+            data.replacen(&format!("{gap},"), &format!("{gap},,"), 1),
         ] {
             assert!(Doc::build_fast(invalid.as_bytes()).is_none());
         }
