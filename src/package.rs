@@ -72,6 +72,7 @@ impl<'a> Package<'a> {
     /// ```
     #[napi]
     pub fn diff(&self, exists_versions: Vec<String>) -> Result<DiffResult> {
+        json::check_position_range(self.data.len())?;
         let data = self.data;
         let entries: &[Entry] = match &self.doc().versions {
             Versions::Absent => {
@@ -132,8 +133,9 @@ impl<'a> Package<'a> {
     }
 
     #[napi(getter)]
-    pub fn readme_position(&self) -> Option<(u32, u32)> {
-        self.doc().get(self.data, "readme").map(Entry::position)
+    pub fn readme_position(&self) -> Result<Option<(u32, u32)>> {
+        json::check_position_range(self.data.len())?;
+        Ok(self.doc().get(self.data, "readme").map(Entry::position))
     }
 
     #[napi(getter)]
@@ -257,6 +259,7 @@ impl<'a> Package<'a> {
     #[napi]
     pub fn get_in_position(&self, paths: Vec<String>) -> Result<Option<(u32, u32)>> {
         json::check_paths(&paths)?;
+        json::check_position_range(self.data.len())?;
         Ok(self.lookup(&paths))
     }
 

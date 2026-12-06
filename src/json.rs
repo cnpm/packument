@@ -33,6 +33,22 @@ pub(crate) fn build_pointers(paths: &[String]) -> Vec<PointerNode> {
     paths.iter().map(|p| p.as_str().into()).collect()
 }
 
+/// Byte positions cross to JavaScript as `u32`, so the APIs that return them
+/// reject longer documents instead of returning truncated offsets.
+#[inline]
+pub(crate) fn check_position_range(len: usize) -> Result<()> {
+    if len > u32::MAX as usize {
+        return Err(napi::Error::new(
+            Status::InvalidArg,
+            format!(
+                "byte positions are 32-bit, so the document must not exceed {} bytes",
+                u32::MAX
+            ),
+        ));
+    }
+    Ok(())
+}
+
 #[inline]
 pub(crate) fn check_paths(paths: &[String]) -> Result<()> {
     if paths.is_empty() {
@@ -50,6 +66,7 @@ pub fn detect_set_property_position(
     paths: Vec<String>,
 ) -> Result<SetPropertyPositionResult> {
     check_paths(&paths)?;
+    check_position_range(data.len())?;
     if let Some(result) = fast_set_property_position(data, &paths) {
         return Ok(result);
     }
@@ -148,6 +165,7 @@ pub fn detect_delete_property_position(
     paths: Vec<String>,
 ) -> Result<DeletePropertyPositionResult> {
     check_paths(&paths)?;
+    check_position_range(data.len())?;
     if let Some(result) = fast_delete_property_position(data, &paths) {
         return Ok(result);
     }
@@ -278,6 +296,7 @@ pub struct GetInResult {
 #[napi]
 pub fn get_in(data: &[u8], paths: Vec<String>) -> Result<Option<GetInResult>> {
     check_paths(&paths)?;
+    check_position_range(data.len())?;
     if let Some(found) = fast_get(data, &paths) {
         return Ok(found.map(|(start, end)| GetInResult { start, end }));
     }
@@ -292,6 +311,7 @@ pub fn get_in(data: &[u8], paths: Vec<String>) -> Result<Option<GetInResult>> {
     }
 }
 
+/// Callers check `check_position_range` first, so the offsets fit in `u32`.
 pub(crate) fn get_value_position(data: &[u8], value: &LazyValue) -> (u32, u32) {
     // Lazy iterators can include trailing whitespace when skipping numbers.
     let raw = value.as_raw_str().trim_end_matches([' ', '\t', '\r', '\n']);
@@ -515,4 +535,16 @@ fn fast_delete_property_position(
         start,
         end,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_positions_past_u32() {
+        assert!(check_position_range(u32::MAX as usize).is_ok());
+        let error = check_position_range(u32::MAX as usize + 1).unwrap_err();
+        assert_eq!(error.status, Status::InvalidArg);
+    }
 }

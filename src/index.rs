@@ -291,7 +291,8 @@ impl Entry {
         &data[self.start..self.end]
     }
 
-    /// The value span as returned to JavaScript.
+    /// The value span as returned to JavaScript. Callers check
+    /// `json::check_position_range` first, so the offsets fit in `u32`.
     #[inline]
     pub(crate) fn position(&self) -> (u32, u32) {
         (self.start as u32, self.end as u32)

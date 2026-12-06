@@ -127,6 +127,8 @@ console.log(diff.removedVersions) // Versions in local but not in remote
 
 The `addedVersions` array includes position information `(startPos, endPos)` which allows you to extract the raw JSON metadata for each version directly from the buffer without parsing the entire package:
 
+Positions are 32-bit, so `diff`, `readmePosition`, `getInPosition` and the `JSONBuilder` methods that return positions throw for documents larger than 4 GiB.
+
 ```javascript
 const diff = remotePkg.diff(localVersions)
 
