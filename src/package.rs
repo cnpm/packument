@@ -29,7 +29,7 @@ impl<'a> Package<'a> {
     pub fn new(data: &'a [u8]) -> Result<Self> {
         let to_napi = |e: sonic_rs::Error| Error::new(Status::InvalidArg, e.to_string());
         let doc = OnceCell::new();
-        if data.len() >= index::LARGE_DOCUMENT {
+        if index::validate_in_parallel(data.len()) {
             let _ = doc.set(Doc::build(data).map_err(to_napi)?);
         } else {
             from_slice::<LazyValue>(data).map_err(to_napi)?;
@@ -199,7 +199,7 @@ impl<'a> Package<'a> {
         let data = self.data;
         let parse = |entry: &Entry| from_slice::<Version>(entry.value(data));
         let bytes = entries.last().map_or(0, |e| e.end) - entries.first().map_or(0, |e| e.start);
-        let parsed: Vec<_> = if bytes as usize > PARALLEL_VERSIONS_BYTES {
+        let parsed: Vec<_> = if bytes > PARALLEL_VERSIONS_BYTES {
             entries.par_iter().map(parse).collect()
         } else {
             entries.iter().map(parse).collect()
@@ -303,11 +303,11 @@ impl<'a> Package<'a> {
         if rest.is_empty() {
             return Some(entry.position());
         }
-        // SAFETY: the constructor validated every value of the document.
-        let value =
-            unsafe { sonic_rs::get_unchecked(entry.value(data), json::build_pointers(rest)) }
-                .ok()?;
-        Some(index::lazy_position(data, &value))
+        // The caller can write to the buffer after construction, so the
+        // checked `get` validates the bytes it walks.
+        let value = sonic_rs::get(entry.value(data), json::build_pointers(rest)).ok()?;
+        let (start, end) = index::lazy_position(data, &value);
+        Some((start as u32, end as u32))
     }
 
     fn get_record_by_key(&self, key: &str) -> Option<HashMap<String, String>> {

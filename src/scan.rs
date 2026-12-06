@@ -295,6 +295,10 @@ pub(crate) fn scan_object(data: &[u8], start: usize) -> Option<(Vec<RawEntry>, u
 pub(crate) const PARALLEL_SCAN_BYTES: usize = 4 * 1024 * 1024;
 /// Bytes per chunk of the parallel scan.
 const SCAN_CHUNK_BYTES: usize = 1024 * 1024;
+/// Chunks per thread in one group of the parallel scan. The scan stops after
+/// the group that holds the object's close, so a small object does not cost
+/// a scan of the rest of the document.
+const GROUP_CHUNKS_PER_THREAD: usize = 4;
 
 /// Depth bookkeeping of one chunk, for one assumption about whether the chunk
 /// starts inside a string. Depths are relative to the chunk start.
@@ -394,15 +398,24 @@ fn scan_chunk(data: &[u8], from: usize, to: usize) -> Chunk {
 /// pool and stitched together. Only the separators are located; the caller
 /// must validate every key and value span, which also proves the glue.
 pub(crate) fn scan_object_par(data: &[u8], start: usize) -> Option<(Vec<RawEntry>, usize)> {
-    let threads = rayon::current_num_threads().max(1);
-    let chunk_bytes = SCAN_CHUNK_BYTES.max(data.len().saturating_sub(start) / (threads * 4) + 1);
-    scan_object_chunks(data, start, chunk_bytes)
+    let threads = rayon::current_num_threads();
+    // The two-track chunk scan does more work than the sequential scanner.
+    if threads <= 1 {
+        return scan_object(data, start);
+    }
+    scan_object_chunks(
+        data,
+        start,
+        SCAN_CHUNK_BYTES,
+        threads * GROUP_CHUNKS_PER_THREAD,
+    )
 }
 
-fn scan_object_chunks(
+pub(crate) fn scan_object_chunks(
     data: &[u8],
     start: usize,
     chunk_bytes: usize,
+    group_chunks: usize,
 ) -> Option<(Vec<RawEntry>, usize)> {
     use rayon::prelude::*;
 
@@ -410,39 +423,43 @@ fn scan_object_chunks(
         return None;
     }
     let from = start + 1;
-    let bounds: Vec<usize> = (from..data.len()).step_by(chunk_bytes).collect();
-    let chunks: Vec<Chunk> = bounds
-        .par_iter()
-        .map(|&b| scan_chunk(data, b, (b + chunk_bytes).min(data.len())))
-        .collect();
-
     // Walk the chunks in order with the real start depth and string state.
     // Depth 1 is inside the object; the close returns to depth 0.
     let mut depth = 1i64;
     let mut in_string = false;
     let mut seps = Vec::new();
     let mut close = None;
-    for chunk in &chunks {
-        let track = &chunk.tracks[in_string as usize];
-        let target = 1 - depth;
-        let close_at = track
-            .lows
-            .iter()
-            .find(|&&(_, d)| d == target - 1)
-            .map(|&(p, _)| p);
-        seps.extend(
-            track
-                .seps
+    let mut group_start = from;
+    while close.is_none() && group_start < data.len() {
+        let group_end = data.len().min(group_start + chunk_bytes * group_chunks);
+        let bounds: Vec<usize> = (group_start..group_end).step_by(chunk_bytes).collect();
+        let chunks: Vec<Chunk> = bounds
+            .par_iter()
+            .map(|&b| scan_chunk(data, b, (b + chunk_bytes).min(group_end)))
+            .collect();
+        for chunk in &chunks {
+            let track = &chunk.tracks[in_string as usize];
+            let target = 1 - depth;
+            let close_at = track
+                .lows
                 .iter()
-                .filter(|&&(p, d, _)| d == target && close_at.is_none_or(|c| p < c))
-                .map(|&(p, _, comma)| (p as usize, comma)),
-        );
-        if let Some(c) = close_at {
-            close = Some(c as usize);
-            break;
+                .find(|&&(_, d)| d == target - 1)
+                .map(|&(p, _)| p);
+            seps.extend(
+                track
+                    .seps
+                    .iter()
+                    .filter(|&&(p, d, _)| d == target && close_at.is_none_or(|c| p < c))
+                    .map(|&(p, _, comma)| (p as usize, comma)),
+            );
+            if let Some(c) = close_at {
+                close = Some(c as usize);
+                break;
+            }
+            depth += track.depth;
+            in_string ^= chunk.ends_in_string;
         }
-        depth += track.depth;
-        in_string ^= chunk.ends_in_string;
+        group_start = group_end;
     }
     let close = close?;
 
@@ -551,15 +568,21 @@ mod tests {
             )
         });
         for chunk_bytes in [1, 7, 64, 100, 997, 1 << 20] {
-            let par = scan_object_chunks(data, start, chunk_bytes).map(|(e, end)| {
-                (
-                    e.iter()
-                        .map(|e| (e.key_start, e.key_end, e.start, e.end))
-                        .collect::<Vec<_>>(),
-                    end,
-                )
-            });
-            assert_eq!(seq, par, "chunk_bytes {chunk_bytes}");
+            for group_chunks in [1, 3, 64] {
+                let par =
+                    scan_object_chunks(data, start, chunk_bytes, group_chunks).map(|(e, end)| {
+                        (
+                            e.iter()
+                                .map(|e| (e.key_start, e.key_end, e.start, e.end))
+                                .collect::<Vec<_>>(),
+                            end,
+                        )
+                    });
+                assert_eq!(
+                    seq, par,
+                    "chunk_bytes {chunk_bytes} group_chunks {group_chunks}"
+                );
+            }
         }
     }
 

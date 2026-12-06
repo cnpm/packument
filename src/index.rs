@@ -23,7 +23,15 @@ use crate::scan::{self, ObjectScanner, RawEntry};
 /// Documents below this size are validated by one sequential sonic-rs pass,
 /// and indexed on first use. Waking the rayon pool costs more than it saves
 /// below a few hundred kilobytes.
-pub(crate) const LARGE_DOCUMENT: usize = 512 * 1024;
+const LARGE_DOCUMENT: usize = 512 * 1024;
+/// The scanners and spans store offsets as `u32`.
+pub(crate) const MAX_INDEXED_BYTES: usize = u32::MAX as usize;
+
+/// Whether `Package::new` should validate through the index. With a single
+/// thread, the split costs more than one sonic-rs pass.
+pub(crate) fn validate_in_parallel(len: usize) -> bool {
+    (LARGE_DOCUMENT..=MAX_INDEXED_BYTES).contains(&len) && rayon::current_num_threads() > 1
+}
 /// Validate on the rayon pool when the spans add up to more than this.
 const PARALLEL_THRESHOLD: usize = 512 * 1024;
 /// Bytes per rayon task.
@@ -139,15 +147,30 @@ impl Spans {
 
     /// Adds consecutive entries of one object, grouped into runs of about
     /// `BATCH_BYTES`. The separators between runs are whitespace and one
-    /// comma, which the scanners guarantee.
+    /// comma, and the separator between a key and its value is whitespace
+    /// and one colon, which the scanners guarantee.
     pub(crate) fn push_entries(&mut self, entries: &[RawEntry]) {
         if !self.enabled {
             return;
         }
         let mut run: Option<(usize, usize)> = None;
         for entry in entries {
-            let end = entry.end as usize;
-            let first = run.map_or(entry.key_start as usize, |(first, _)| first);
+            let (key_start, start, end) = (
+                entry.key_start as usize,
+                entry.start as usize,
+                entry.end as usize,
+            );
+            // Validate a large entry in place: a run is copied into
+            // `OBJECT_BUFFER`, which keeps its capacity.
+            if end - key_start >= BATCH_BYTES {
+                if let Some((first, last)) = run.take() {
+                    self.push_span(first, last, true);
+                }
+                self.push(key_start, entry.key_end as usize);
+                self.push(start, end);
+                continue;
+            }
+            let first = run.map_or(key_start, |(first, _)| first);
             if end - first >= BATCH_BYTES {
                 self.push_span(first, end, true);
                 run = None;
@@ -224,26 +247,26 @@ pub(crate) fn key_matches(
 
 /// An object entry of a validated document.
 pub(crate) struct Entry {
-    key_start: u32,
-    key_end: u32,
+    key_start: usize,
+    key_end: usize,
     /// The decoded key when the raw key has escapes.
     decoded: Option<Box<str>>,
-    pub start: u32,
-    pub end: u32,
+    pub start: usize,
+    pub end: usize,
 }
 
 impl Entry {
     fn from_raw(raw: &RawEntry, decoded: Option<Box<str>>) -> Self {
         Entry {
-            key_start: raw.key_start + 1,
-            key_end: raw.key_end - 1,
+            key_start: raw.key_start as usize + 1,
+            key_end: raw.key_end as usize - 1,
             decoded,
-            start: raw.start,
-            end: raw.end,
+            start: raw.start as usize,
+            end: raw.end as usize,
         }
     }
 
-    fn owned(key: &str, (start, end): (u32, u32)) -> Self {
+    fn owned(key: &str, (start, end): (usize, usize)) -> Self {
         Entry {
             key_start: 0,
             key_end: 0,
@@ -258,7 +281,7 @@ impl Entry {
     pub(crate) fn key<'a>(&'a self, data: &'a [u8]) -> &'a [u8] {
         match &self.decoded {
             Some(key) => key.as_bytes(),
-            None => &data[self.key_start as usize..self.key_end as usize],
+            None => &data[self.key_start..self.key_end],
         }
     }
 
@@ -269,12 +292,13 @@ impl Entry {
 
     #[inline]
     pub(crate) fn value<'a>(&self, data: &'a [u8]) -> &'a [u8] {
-        &data[self.start as usize..self.end as usize]
+        &data[self.start..self.end]
     }
 
+    /// The value span as returned to JavaScript.
     #[inline]
     pub(crate) fn position(&self) -> (u32, u32) {
-        (self.start, self.end)
+        (self.start as u32, self.end as u32)
     }
 }
 
@@ -287,7 +311,7 @@ pub(crate) enum Versions {
 
 pub(crate) struct Doc {
     /// The root value span, without surrounding whitespace.
-    pub root: (u32, u32),
+    pub root: (usize, usize),
     /// False when the root is valid JSON but not an object.
     pub is_object: bool,
     /// Root entries in document order, duplicates included.
@@ -298,15 +322,19 @@ pub(crate) struct Doc {
 impl Doc {
     /// Validates `data` and indexes it.
     pub(crate) fn build(data: &[u8]) -> sonic_rs::Result<Doc> {
-        if let Some(doc) = Self::build_fast(data) {
-            return Ok(doc);
+        if data.len() <= MAX_INDEXED_BYTES {
+            if let Some(doc) = Self::build_fast(data) {
+                return Ok(doc);
+            }
         }
         Self::build_slow(data)
     }
 
     /// Indexes a document that has passed `sonic_rs::from_slice`.
     pub(crate) fn index_validated(data: &[u8]) -> Doc {
-        Self::scan(data, &mut Spans::disabled())
+        (data.len() <= MAX_INDEXED_BYTES)
+            .then(|| Self::scan(data, &mut Spans::disabled()))
+            .flatten()
             .or_else(|| Self::build_slow(data).ok())
             .unwrap_or(Doc {
                 root: (0, 0),
@@ -368,7 +396,7 @@ impl Doc {
             return None;
         }
         Some(Doc {
-            root: (root_start as u32, root_end as u32),
+            root: (root_start, root_end),
             is_object: true,
             entries,
             versions,
@@ -427,10 +455,10 @@ fn scan_versions(data: &[u8], start: usize, spans: &mut Spans) -> Option<(Vec<En
 
 /// Byte span of a lazy value that borrows from `data`, without the trailing
 /// whitespace that lazy iterators keep after numbers.
-pub(crate) fn lazy_position(data: &[u8], value: &LazyValue) -> (u32, u32) {
+pub(crate) fn lazy_position(data: &[u8], value: &LazyValue) -> (usize, usize) {
     let raw = value.as_raw_str().trim_end_matches([' ', '\t', '\r', '\n']);
     let offset = raw.as_ptr() as usize - data.as_ptr() as usize;
-    (offset as u32, (offset + raw.len()) as u32)
+    (offset, offset + raw.len())
 }
 
 /// Decodes a JSON string token (with quotes).
@@ -559,6 +587,98 @@ mod tests {
         ] {
             let invalid = data.replacen(from, to, 1);
             assert!(Doc::build_fast(invalid.as_bytes()).is_none(), "{to}");
+        }
+    }
+
+    #[test]
+    fn validates_large_entries_in_place() {
+        let data = format!(
+            r#"{{"versions":{{"1.0.0":{{"readme":"{}"}},"2.0.0":{{}}}}}}"#,
+            "r".repeat(100 * 1024)
+        );
+        let doc = Doc::build_fast(data.as_bytes()).unwrap();
+        let Versions::Object(entries) = &doc.versions else {
+            panic!("versions should be an object")
+        };
+        assert_eq!(entries.len(), 2);
+        for invalid in [
+            data.replacen("rrrr", "r\\qr", 1),
+            data.replacen(r#""readme":"#, r#""readme"::"#, 1),
+        ] {
+            assert!(Doc::build_fast(invalid.as_bytes()).is_none());
+        }
+    }
+
+    /// The fast path with every object split by the chunk scanner.
+    fn accepts_with_chunks(data: &[u8], chunk_bytes: usize, group_chunks: usize) -> bool {
+        let split = |start: usize| scan::scan_object_chunks(data, start, chunk_bytes, group_chunks);
+        let Some((entries, end)) = split(scan::skip_ws(data, 0)) else {
+            return false;
+        };
+        if scan::skip_ws(data, end) != data.len() {
+            return false;
+        }
+        let mut spans = Spans::default();
+        for entry in &entries {
+            let (start, end) = (entry.start as usize, entry.end as usize);
+            spans.push(entry.key_start as usize, entry.key_end as usize);
+            if data[start] != b'{' {
+                spans.push(start, end);
+                continue;
+            }
+            match split(start) {
+                Some((inner, inner_end)) if inner_end == end => spans.push_entries(&inner),
+                _ => return false,
+            }
+        }
+        spans.validate(data)
+    }
+
+    #[test]
+    fn fast_path_accepts_only_valid_json() {
+        let mut base = String::from(r#"{"name":"x","dist-tags":{"latest":"1.0.0"},"versions":{"#);
+        for i in 0..40 {
+            if i > 0 {
+                base.push(',');
+            }
+            base.push_str(&format!(
+                r#""{i}.0.0" : {{"name":"x","s":"a\"b\\c,:{{[","a":[1,{{"b":[]}},"]"],"n":-1.5e3}}"#
+            ));
+        }
+        base.push_str(r#"},"time":{"1.0.0":"2020"}}"#);
+        let base = base.into_bytes();
+        assert!(Doc::build_fast(&base).is_some());
+        assert!(accepts_with_chunks(&base, 7, 3));
+
+        // Insert or delete punctuation at random positions (xorshift, fixed seed).
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        const PUNCTUATION: &[u8] = b"\"\\{}[]:, ";
+        for _ in 0..3000 {
+            let mut data = base.clone();
+            for _ in 0..1 + next(3) {
+                let at = next(data.len());
+                if next(2) == 0 {
+                    data.remove(at);
+                } else {
+                    data.insert(at, PUNCTUATION[next(PUNCTUATION.len())]);
+                }
+            }
+            let valid = sonic_rs::from_slice::<IgnoredAny>(&data).is_ok();
+            let text = String::from_utf8_lossy(&data);
+            if Doc::build_fast(&data).is_some() {
+                assert!(valid, "{text}");
+            }
+            for (chunk_bytes, group_chunks) in [(7, 64), (64, 4), (1000, 1)] {
+                if accepts_with_chunks(&data, chunk_bytes, group_chunks) {
+                    assert!(valid, "chunk_bytes {chunk_bytes}: {text}");
+                }
+            }
         }
     }
 }

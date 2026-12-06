@@ -183,7 +183,7 @@ pub(crate) fn meta_info(data: &[u8], doc: &Doc) -> Result<MetaInfo> {
             return Ok(meta);
         }
     }
-    let root = &data[doc.root.0 as usize..doc.root.1 as usize];
+    let root = &data[doc.root.0..doc.root.1];
     let raw_json =
         std::str::from_utf8(root).map_err(|e| Error::new(Status::InvalidArg, e.to_string()))?;
     parse_meta_info(raw_json)

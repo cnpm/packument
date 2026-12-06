@@ -337,6 +337,9 @@ fn walk(
 
 /// `Some(None)` when the path is missing, `Some(Some(span))` when found.
 fn fast_get(data: &[u8], paths: &[String]) -> Option<Option<(u32, u32)>> {
+    if data.len() > index::MAX_INDEXED_BYTES {
+        return None;
+    }
     let mut spans = Spans::default();
     match walk(data, paths, &mut spans)? {
         Err(_) => spans.validate(data).then_some(None),
@@ -350,6 +353,9 @@ fn fast_get(data: &[u8], paths: &[String]) -> Option<Option<(u32, u32)>> {
 }
 
 fn fast_set_property_position(data: &[u8], paths: &[String]) -> Option<SetPropertyPositionResult> {
+    if data.len() > index::MAX_INDEXED_BYTES {
+        return None;
+    }
     let (parents, property) = paths.split_at(paths.len() - 1);
     let property = &property[0];
     let mut spans = Spans::default();
@@ -443,6 +449,9 @@ fn fast_delete_property_position(
     data: &[u8],
     paths: &[String],
 ) -> Option<DeletePropertyPositionResult> {
+    if data.len() > index::MAX_INDEXED_BYTES {
+        return None;
+    }
     let (parents, property) = paths.split_at(paths.len() - 1);
     let property = &property[0];
     let mut spans = Spans::default();
