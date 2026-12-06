@@ -1,7 +1,9 @@
 #![deny(clippy::all)]
 
+mod index;
 mod json;
 mod package;
+mod scan;
 mod view;
 
 pub use json::*;

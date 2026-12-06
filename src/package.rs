@@ -1,28 +1,40 @@
 use serde::Deserialize;
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
-use sonic_rs::{from_slice, from_str};
-use sonic_rs::{JsonValueTrait, LazyValue};
+use rayon::prelude::*;
+use sonic_rs::{from_slice, from_str, JsonValueTrait, LazyValue};
 
+use crate::index::{self, Doc, Entry, Versions};
 use crate::json;
 use crate::view;
+
+/// Parse version manifests on the rayon pool above this many bytes.
+const PARALLEL_VERSIONS_BYTES: usize = 256 * 1024;
 
 /// Package metadata document, sometimes informally called a "packument" or "doc.json".
 /// @see <https://github.com/npm/registry/blob/main/docs/responses/package-metadata.md>
 #[napi]
 pub struct Package<'a> {
-    root: LazyValue<'a>,
+    data: &'a [u8],
+    /// Index of the validated document, built on first use for small ones.
+    doc: OnceCell<Doc>,
 }
 
 #[napi]
 impl<'a> Package<'a> {
     #[napi(constructor)]
     pub fn new(data: &'a [u8]) -> Result<Self> {
-        let root: LazyValue =
-            from_slice(data).map_err(|e| Error::new(Status::InvalidArg, e.to_string()))?;
-        Ok(Package { root })
+        let to_napi = |e: sonic_rs::Error| Error::new(Status::InvalidArg, e.to_string());
+        let doc = OnceCell::new();
+        if data.len() >= index::LARGE_DOCUMENT {
+            let _ = doc.set(Doc::build(data).map_err(to_napi)?);
+        } else {
+            from_slice::<LazyValue>(data).map_err(to_napi)?;
+        }
+        Ok(Package { data, doc })
     }
 
     /// Find the diff versions between the local package and the remote package
@@ -60,36 +72,39 @@ impl<'a> Package<'a> {
     /// ```
     #[napi]
     pub fn diff(&self, exists_versions: Vec<String>) -> Result<DiffResult> {
-        let mut added_versions = Vec::new();
-        let mut removed_versions = Vec::new();
-        let Some(versions) = self.versions_value() else {
-            return Ok(DiffResult {
-                added_versions,
-                removed_versions,
-            });
+        let data = self.data;
+        let entries: &[Entry] = match &self.doc().versions {
+            Versions::Absent => {
+                return Ok(DiffResult {
+                    added_versions: Vec::new(),
+                    removed_versions: Vec::new(),
+                })
+            }
+            Versions::NotObject => &[],
+            Versions::Object(entries) => entries,
         };
 
-        let exists_versions_set = exists_versions
-            .iter()
-            .map(|s| s.as_str())
-            .collect::<HashSet<_>>();
-        let mut all_versions = HashMap::new();
-        for (key, value) in versions.into_object_iter().into_iter().flatten().flatten() {
-            all_versions.insert(key, self.position(&value));
+        // A duplicated version key keeps the position of its last entry.
+        let mut remote: HashMap<&[u8], usize> = HashMap::with_capacity(entries.len());
+        for (i, entry) in entries.iter().enumerate() {
+            remote.insert(entry.key(data), i);
         }
 
         // remove the versions that exist in the local package but not in the remote package
-        for version in exists_versions_set.iter() {
-            let version = *version;
-            if !all_versions.contains_key(version) {
-                removed_versions.push(version.to_string());
+        let mut local: HashSet<&[u8]> = HashSet::with_capacity(exists_versions.len());
+        let mut removed_versions = Vec::new();
+        for version in &exists_versions {
+            if local.insert(version.as_bytes()) && !remote.contains_key(version.as_bytes()) {
+                removed_versions.push(version.clone());
             }
         }
 
         // add the versions that do not exist in the local package but in the remote package
-        for (version, value) in all_versions {
-            if !exists_versions_set.contains(version.as_ref()) {
-                added_versions.push((version.to_string(), value));
+        let mut added_versions = Vec::new();
+        for (i, entry) in entries.iter().enumerate() {
+            let key = entry.key(data);
+            if remote[key] == i && !local.contains(key) {
+                added_versions.push((entry.key_string(data), entry.position()));
             }
         }
         Ok(DiffResult {
@@ -100,16 +115,12 @@ impl<'a> Package<'a> {
 
     #[napi(getter)]
     pub fn name(&self) -> Option<String> {
-        self.root
-            .get("name")
-            .and_then(|v| v.as_str().map(|s| s.to_string()))
+        self.top_str("name")
     }
 
     #[napi(getter)]
     pub fn description(&self) -> Option<String> {
-        self.root
-            .get("description")
-            .and_then(|v| v.as_str().map(|s| s.to_string()))
+        self.top_str("description")
     }
 
     #[napi(getter)]
@@ -117,24 +128,21 @@ impl<'a> Package<'a> {
         // max readme length is 64KB: 64 * 1024
         // https://github.com/npm/marky-markdown/issues/268
         // https://github.com/npm/npm-registry-couchapp/commit/ff64eac716a980aa446346d70ecc57d6b979948a#diff-12e8e4be37ef9a7734b14da361001597de99b907d2eee34e5980f949e551bf13R28
-        self.root
-            .get("readme")
-            .and_then(|v| v.as_str().map(|s| s.to_string()))
+        self.top_str("readme")
     }
 
     #[napi(getter)]
     pub fn readme_position(&self) -> Option<(u32, u32)> {
-        let readme = self.root.get("readme")?;
-        Some(self.position(&readme))
+        self.doc().get(self.data, "readme").map(Entry::position)
     }
 
     #[napi(getter)]
     pub fn repository(&self) -> Option<Either<String, Repository>> {
-        let repo = self.root.get("repository")?;
-        if let Some(s) = repo.as_str() {
-            Some(Either::A(s.to_string()))
+        let repo = self.top_value("repository")?;
+        if repo.first() == Some(&b'"') {
+            index::decode_str(repo).map(Either::A)
         } else {
-            from_str(repo.as_raw_str()).ok().map(Either::B)
+            from_slice(repo).ok().map(Either::B)
         }
     }
 
@@ -150,29 +158,30 @@ impl<'a> Package<'a> {
 
     #[napi(getter)]
     pub fn maintainers(&self) -> Option<Vec<Human>> {
-        self.root.get("maintainers").and_then(|maintainers| {
-            if maintainers.is_null() {
-                None
-            } else {
-                Some(
-                    maintainers
-                        .into_array_iter()
-                        .into_iter()
-                        .flatten()
-                        .flatten()
-                        .filter_map(|value| from_str(value.as_raw_str()).ok())
-                        .collect(),
-                )
-            }
-        })
+        let maintainers = self.top_value("maintainers")?;
+        if maintainers == b"null" {
+            return None;
+        }
+        Some(
+            sonic_rs::to_array_iter(maintainers)
+                .flatten()
+                .filter_map(|value| from_str(value.as_raw_str()).ok())
+                .collect(),
+        )
     }
 
     #[napi(getter)]
     pub fn is_unpublished(&self) -> bool {
-        let Some(time) = self.root.get("time") else {
+        let Some(time) = self.top_value("time") else {
             return false;
         };
-        for (key, value) in time.into_object_iter().into_iter().flatten().flatten() {
+        // Without the key bytes or an escape, no key can be `unpublished`.
+        if memchr::memmem::find(time, b"unpublished").is_none()
+            && memchr::memchr(b'\\', time).is_none()
+        {
+            return false;
+        }
+        for (key, value) in sonic_rs::to_object_iter(time).flatten() {
             // {"unpublished": "2022-01-14T12:34:23.941Z"}
             // {"unpublished": {"time": "2022-01-14T12:34:23.941Z", "versions": ["0.0.1"]}}
             if key == "unpublished" && (value.is_str() || value.is_object()) {
@@ -184,23 +193,33 @@ impl<'a> Package<'a> {
 
     #[napi(getter)]
     pub fn versions(&self) -> Result<HashMap<String, Version>> {
-        let mut out = HashMap::default();
-        let Some(versions) = self.versions_value() else {
-            return Ok(out);
+        let Versions::Object(entries) = &self.doc().versions else {
+            return Ok(HashMap::default());
         };
-        for (key, value) in versions.into_object_iter().into_iter().flatten().flatten() {
-            let version: Version = from_str(value.as_raw_str())
-                .map_err(|e| Error::new(Status::InvalidArg, e.to_string()))?;
-            out.insert(key.to_string(), version);
+        let data = self.data;
+        let parse = |entry: &Entry| from_slice::<Version>(entry.value(data));
+        let bytes = entries.last().map_or(0, |e| e.end) - entries.first().map_or(0, |e| e.start);
+        let parsed: Vec<_> = if bytes as usize > PARALLEL_VERSIONS_BYTES {
+            entries.par_iter().map(parse).collect()
+        } else {
+            entries.iter().map(parse).collect()
+        };
+        let mut out = HashMap::with_capacity(entries.len());
+        for (entry, version) in entries.iter().zip(parsed) {
+            let version = version.map_err(|e| Error::new(Status::InvalidArg, e.to_string()))?;
+            out.insert(entry.key_string(data), version);
         }
         Ok(out)
     }
 
     #[napi]
     pub fn get_latest_version(&self) -> Option<Version> {
-        let tags = self.root.get("dist-tags")?;
+        let tags = self.top_value("dist-tags")?;
+        if tags.first() != Some(&b'{') {
+            return None;
+        }
         let mut latest_version = None;
-        for (key, value) in tags.into_object_iter()?.flatten() {
+        for (key, value) in sonic_rs::to_object_iter(tags).flatten() {
             if key == "latest" {
                 if let Some(version) = value.as_str() {
                     latest_version = Some(version.to_string());
@@ -210,15 +229,13 @@ impl<'a> Package<'a> {
         }
         let latest_version = latest_version?;
 
-        let versions = self.versions_value()?;
-        for (key, value) in versions.into_object_iter()?.flatten() {
-            if key == latest_version {
-                if let Ok(version) = from_str(value.as_raw_str()) {
-                    return Some(version);
-                }
-            }
-        }
-        None
+        let Versions::Object(entries) = &self.doc().versions else {
+            return None;
+        };
+        entries
+            .iter()
+            .filter(|entry| entry.key(self.data) == latest_version.as_bytes())
+            .find_map(|entry| from_slice(entry.value(self.data)).ok())
     }
 
     /// Get the position of a value at the specified path in the package metadata.
@@ -240,10 +257,7 @@ impl<'a> Package<'a> {
     #[napi]
     pub fn get_in_position(&self, paths: Vec<String>) -> Result<Option<(u32, u32)>> {
         json::check_paths(&paths)?;
-        Ok(self
-            .root
-            .pointer(json::build_pointers(&paths))
-            .map(|value| self.position(&value)))
+        Ok(self.lookup(&paths))
     }
 
     /// Get all commonly-needed top-level metadata in a single pass.
@@ -253,42 +267,60 @@ impl<'a> Package<'a> {
     /// Avoids separate top-level lookups for each field.
     #[napi]
     pub fn get_meta_info(&self) -> Result<view::MetaInfo> {
-        view::parse_meta_info(self.root.as_raw_str())
+        view::meta_info(self.data, self.doc())
     }
 
-    fn versions_value(&self) -> Option<LazyValue<'a>> {
-        // The constructor already validated the document. Iterating its lazy
-        // values reuses that validation; get("versions") validates the entire
-        // versions object again before returning it.
-        self.root
-            .clone()
-            .into_object_iter()?
-            .flatten()
-            .find_map(|(key, value)| (key == "versions").then_some(value))
+    fn doc(&self) -> &Doc {
+        self.doc.get_or_init(|| Doc::index_validated(self.data))
     }
 
-    fn position(&self, value: &LazyValue) -> (u32, u32) {
-        json::get_value_position(self.root.as_raw_str().as_bytes(), value)
+    /// The raw value of the first root entry with `key`.
+    fn top_value(&self, key: &str) -> Option<&'a [u8]> {
+        let data = self.data;
+        self.doc().get(data, key).map(|entry| entry.value(data))
+    }
+
+    fn top_str(&self, key: &str) -> Option<String> {
+        let value = self.top_value(key)?;
+        if value.first() != Some(&b'"') {
+            return None;
+        }
+        index::decode_str(value)
+    }
+
+    fn lookup(&self, paths: &[String]) -> Option<(u32, u32)> {
+        let data = self.data;
+        let first = self.doc().get(data, &paths[0])?;
+        let (entry, rest) = match (&self.doc().versions, paths.get(1)) {
+            (Versions::Object(versions), Some(version)) if paths[0] == "versions" => (
+                versions
+                    .iter()
+                    .find(|e| e.key(data) == version.as_bytes())?,
+                &paths[2..],
+            ),
+            _ => (first, &paths[1..]),
+        };
+        if rest.is_empty() {
+            return Some(entry.position());
+        }
+        // SAFETY: the constructor validated every value of the document.
+        let value =
+            unsafe { sonic_rs::get_unchecked(entry.value(data), json::build_pointers(rest)) }
+                .ok()?;
+        Some(index::lazy_position(data, &value))
     }
 
     fn get_record_by_key(&self, key: &str) -> Option<HashMap<String, String>> {
-        self.root.get(key).and_then(|value| {
-            if value.is_null() {
-                None
-            } else {
-                Some(
-                    value
-                        .into_object_iter()
-                        .into_iter()
-                        .flatten()
-                        .flatten()
-                        .filter_map(|(key, value)| {
-                            value.as_str().map(|s| (key.to_string(), s.to_string()))
-                        })
-                        .collect(),
-                )
-            }
-        })
+        let value = self.top_value(key)?;
+        if value == b"null" {
+            return None;
+        }
+        Some(
+            sonic_rs::to_object_iter(value)
+                .flatten()
+                .filter_map(|(key, value)| value.as_str().map(|s| (key.to_string(), s.to_string())))
+                .collect(),
+        )
     }
 }
 

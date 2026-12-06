@@ -14,6 +14,8 @@ It provides a way to parse package metadata from buffer and diff versions betwee
 
 Based on [sonic-rs](https://github.com/cloudwego/sonic-rs) to parse JSON efficiently.
 
+`Package` and `JSONBuilder` split the validation of large documents across a [rayon](https://github.com/rayon-rs/rayon) thread pool with one thread per CPU core. Set `RAYON_NUM_THREADS` to cap the pool size.
+
 ## Features
 
 - [x] Parse package metadata from buffer

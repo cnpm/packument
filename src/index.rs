@@ -1,0 +1,564 @@
+//! Validated index of a packument document.
+//!
+//! The constructor of `Package` validates the whole document, as it always
+//! has. Instead of one sequential sonic-rs pass, the fast path:
+//!
+//! 1. scans the root object and the `versions` object with the SIMD
+//!    structural scanner, checking the glue between entries strictly;
+//! 2. validates every key and value span with sonic-rs, in parallel for
+//!    large documents.
+//!
+//! A JSON document is valid exactly when its glue is valid and every key and
+//! value inside it is valid, so the result matches a full validation. The
+//! entry spans are kept as an index, which turns later lookups into slice
+//! reads. When the fast path rejects the input, `Doc::build` reruns the
+//! original sonic-rs code path, which also produces the original error.
+
+use rayon::prelude::*;
+use serde::de::IgnoredAny;
+use sonic_rs::{JsonValueTrait, LazyValue};
+
+use crate::scan::{self, ObjectScanner, RawEntry};
+
+/// Documents below this size are validated by one sequential sonic-rs pass,
+/// and indexed on first use. Waking the rayon pool costs more than it saves
+/// below a few hundred kilobytes.
+pub(crate) const LARGE_DOCUMENT: usize = 512 * 1024;
+/// Validate on the rayon pool when the spans add up to more than this.
+const PARALLEL_THRESHOLD: usize = 512 * 1024;
+/// Bytes per rayon task.
+const BATCH_BYTES: usize = 64 * 1024;
+
+#[inline]
+fn is_valid_json(bytes: &[u8]) -> bool {
+    sonic_rs::from_slice::<IgnoredAny>(bytes).is_ok()
+}
+
+thread_local! {
+    static OBJECT_BUFFER: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Validates `"k1": v1, "k2": v2` (consecutive object entries) by wrapping a
+/// copy in braces, so that one sonic-rs call covers many small entries.
+fn is_valid_entries(bytes: &[u8]) -> bool {
+    OBJECT_BUFFER.with(|buffer| {
+        let mut buffer = buffer.borrow_mut();
+        buffer.clear();
+        buffer.reserve(bytes.len() + 2);
+        buffer.push(b'{');
+        buffer.extend_from_slice(bytes);
+        buffer.push(b'}');
+        is_valid_json(&buffer)
+    })
+}
+
+#[derive(Clone, Copy)]
+struct Span {
+    start: u32,
+    end: u32,
+    /// The span holds consecutive object entries rather than one value.
+    entries: bool,
+}
+
+impl Span {
+    #[inline]
+    fn is_valid(&self, data: &[u8]) -> bool {
+        let bytes = &data[self.start as usize..self.end as usize];
+        if self.entries {
+            is_valid_entries(bytes)
+        } else {
+            is_valid_json(bytes)
+        }
+    }
+}
+
+/// Spans of the document that must all be valid JSON.
+pub(crate) struct Spans {
+    spans: Vec<Span>,
+    bytes: usize,
+    /// False when the document is already validated.
+    enabled: bool,
+}
+
+impl Default for Spans {
+    fn default() -> Self {
+        Spans {
+            spans: Vec::new(),
+            bytes: 0,
+            enabled: true,
+        }
+    }
+}
+
+impl Spans {
+    fn disabled() -> Self {
+        Spans {
+            enabled: false,
+            ..Spans::default()
+        }
+    }
+
+    #[inline]
+    fn push_span(&mut self, start: usize, end: usize, entries: bool) {
+        if self.enabled {
+            self.spans.push(Span {
+                start: start as u32,
+                end: end as u32,
+                entries,
+            });
+            self.bytes += end - start;
+        }
+    }
+
+    /// Adds one JSON value (or key).
+    #[inline]
+    pub(crate) fn push(&mut self, start: usize, end: usize) {
+        self.push_span(start, end, false);
+    }
+
+    /// Skips the value at `start` and adds it. Returns the end of the value.
+    /// Objects larger than `PARALLEL_SCAN_BYTES` are split into entries, so
+    /// that both the scan and the validation run in parallel.
+    pub(crate) fn skip_value(&mut self, data: &[u8], start: usize) -> Option<usize> {
+        if data.get(start) == Some(&b'{') && data.len() - start > scan::PARALLEL_SCAN_BYTES {
+            // Look for the end near `start` first: the parallel scan reads
+            // the rest of the document.
+            let window = &data[..start + scan::PARALLEL_SCAN_BYTES];
+            if let Some(end) = scan::skip_container(window, start) {
+                self.push(start, end);
+                return Some(end);
+            }
+            let (entries, end) = scan::scan_object_par(data, start)?;
+            self.push_entries(&entries);
+            return Some(end);
+        }
+        let end = scan::skip_value(data, start)?;
+        self.push(start, end);
+        Some(end)
+    }
+
+    /// Adds consecutive entries of one object, grouped into runs of about
+    /// `BATCH_BYTES`. The separators between runs are whitespace and one
+    /// comma, which the scanners guarantee.
+    pub(crate) fn push_entries(&mut self, entries: &[RawEntry]) {
+        if !self.enabled {
+            return;
+        }
+        let mut run: Option<(usize, usize)> = None;
+        for entry in entries {
+            let end = entry.end as usize;
+            let first = run.map_or(entry.key_start as usize, |(first, _)| first);
+            if end - first >= BATCH_BYTES {
+                self.push_span(first, end, true);
+                run = None;
+            } else {
+                run = Some((first, end));
+            }
+        }
+        if let Some((first, last)) = run {
+            self.push_span(first, last, true);
+        }
+    }
+
+    /// Returns true when every span is valid.
+    pub(crate) fn validate(&self, data: &[u8]) -> bool {
+        if self.bytes < PARALLEL_THRESHOLD {
+            return self.spans.iter().all(|span| span.is_valid(data));
+        }
+        let mut bounds = vec![0];
+        let mut acc = 0;
+        for (i, span) in self.spans.iter().enumerate() {
+            acc += (span.end - span.start) as usize;
+            if acc >= BATCH_BYTES {
+                bounds.push(i + 1);
+                acc = 0;
+            }
+        }
+        if *bounds.last().unwrap() != self.spans.len() {
+            bounds.push(self.spans.len());
+        }
+        // Start the largest tasks first, so that a large span does not run
+        // alone at the end.
+        let mut windows: Vec<(usize, usize)> = bounds.windows(2).map(|w| (w[0], w[1])).collect();
+        windows.sort_unstable_by_key(|&(a, b)| {
+            std::cmp::Reverse(self.spans[b - 1].end - self.spans[a].start)
+        });
+        windows
+            .par_iter()
+            .all(|&(a, b)| self.spans[a..b].iter().all(|span| span.is_valid(data)))
+    }
+}
+
+/// Decodes the key of a scanned entry: `Some(None)` when the raw bytes are
+/// the key, `Some(Some(key))` when it had escapes, `None` when it is invalid.
+#[inline]
+pub(crate) fn decode_key(
+    data: &[u8],
+    key_start: usize,
+    key_end: usize,
+) -> Option<Option<Box<str>>> {
+    let inner = &data[key_start + 1..key_end - 1];
+    if memchr::memchr(b'\\', inner).is_none() {
+        return Some(None);
+    }
+    let key: String = sonic_rs::from_slice(&data[key_start..key_end]).ok()?;
+    Some(Some(key.into_boxed_str()))
+}
+
+/// Compares the key of a scanned entry with `key`. `None` when the key has
+/// escapes that do not decode.
+#[inline]
+pub(crate) fn key_matches(
+    data: &[u8],
+    key_start: usize,
+    key_end: usize,
+    key: &str,
+) -> Option<bool> {
+    let inner = &data[key_start + 1..key_end - 1];
+    if memchr::memchr(b'\\', inner).is_none() {
+        return Some(inner == key.as_bytes());
+    }
+    let decoded: String = sonic_rs::from_slice(&data[key_start..key_end]).ok()?;
+    Some(decoded == key)
+}
+
+/// An object entry of a validated document.
+pub(crate) struct Entry {
+    key_start: u32,
+    key_end: u32,
+    /// The decoded key when the raw key has escapes.
+    decoded: Option<Box<str>>,
+    pub start: u32,
+    pub end: u32,
+}
+
+impl Entry {
+    fn from_raw(raw: &RawEntry, decoded: Option<Box<str>>) -> Self {
+        Entry {
+            key_start: raw.key_start + 1,
+            key_end: raw.key_end - 1,
+            decoded,
+            start: raw.start,
+            end: raw.end,
+        }
+    }
+
+    fn owned(key: &str, (start, end): (u32, u32)) -> Self {
+        Entry {
+            key_start: 0,
+            key_end: 0,
+            decoded: Some(key.into()),
+            start,
+            end,
+        }
+    }
+
+    /// The decoded key bytes.
+    #[inline]
+    pub(crate) fn key<'a>(&'a self, data: &'a [u8]) -> &'a [u8] {
+        match &self.decoded {
+            Some(key) => key.as_bytes(),
+            None => &data[self.key_start as usize..self.key_end as usize],
+        }
+    }
+
+    #[inline]
+    pub(crate) fn key_string(&self, data: &[u8]) -> String {
+        String::from_utf8_lossy(self.key(data)).into_owned()
+    }
+
+    #[inline]
+    pub(crate) fn value<'a>(&self, data: &'a [u8]) -> &'a [u8] {
+        &data[self.start as usize..self.end as usize]
+    }
+
+    #[inline]
+    pub(crate) fn position(&self) -> (u32, u32) {
+        (self.start, self.end)
+    }
+}
+
+/// The value of the first `versions` key.
+pub(crate) enum Versions {
+    Absent,
+    NotObject,
+    Object(Vec<Entry>),
+}
+
+pub(crate) struct Doc {
+    /// The root value span, without surrounding whitespace.
+    pub root: (u32, u32),
+    /// False when the root is valid JSON but not an object.
+    pub is_object: bool,
+    /// Root entries in document order, duplicates included.
+    pub entries: Vec<Entry>,
+    pub versions: Versions,
+}
+
+impl Doc {
+    /// Validates `data` and indexes it.
+    pub(crate) fn build(data: &[u8]) -> sonic_rs::Result<Doc> {
+        if let Some(doc) = Self::build_fast(data) {
+            return Ok(doc);
+        }
+        Self::build_slow(data)
+    }
+
+    /// Indexes a document that has passed `sonic_rs::from_slice`.
+    pub(crate) fn index_validated(data: &[u8]) -> Doc {
+        Self::scan(data, &mut Spans::disabled())
+            .or_else(|| Self::build_slow(data).ok())
+            .unwrap_or(Doc {
+                root: (0, 0),
+                is_object: false,
+                entries: Vec::new(),
+                versions: Versions::Absent,
+            })
+    }
+
+    /// The first root entry with `key`.
+    #[inline]
+    pub(crate) fn get(&self, data: &[u8], key: &str) -> Option<&Entry> {
+        self.entries.iter().find(|e| e.key(data) == key.as_bytes())
+    }
+
+    fn build_fast(data: &[u8]) -> Option<Doc> {
+        let mut spans = Spans::default();
+        let doc = Self::scan(data, &mut spans)?;
+        spans.validate(data).then_some(doc)
+    }
+
+    /// Scans the root object and the `versions` object, adding every key and
+    /// value to `spans`. Returns `None` when the structure is not a JSON
+    /// object.
+    fn scan(data: &[u8], spans: &mut Spans) -> Option<Doc> {
+        let root_start = scan::skip_ws(data, 0);
+        let mut scanner = ObjectScanner::new(data, root_start)?;
+        let mut entries = Vec::with_capacity(32);
+        let mut versions = Versions::Absent;
+        while let Some((key_start, key_end, start)) = scanner.next_key().ok()? {
+            let decoded = decode_key(data, key_start, key_end)?;
+            let key = decoded
+                .as_deref()
+                .map_or(&data[key_start + 1..key_end - 1], str::as_bytes);
+            spans.push(key_start, key_end);
+            let end = if matches!(versions, Versions::Absent) && key == b"versions" {
+                if data.get(start) == Some(&b'{') {
+                    let (version_entries, end) = scan_versions(data, start, spans)?;
+                    versions = Versions::Object(version_entries);
+                    end
+                } else {
+                    versions = Versions::NotObject;
+                    spans.skip_value(data, start)?
+                }
+            } else {
+                spans.skip_value(data, start)?
+            };
+            scanner.finish_value(end).ok()?;
+            let raw = RawEntry {
+                key_start: key_start as u32,
+                key_end: key_end as u32,
+                start: start as u32,
+                end: end as u32,
+            };
+            entries.push(Entry::from_raw(&raw, decoded));
+        }
+        let root_end = scanner.end?;
+        if scan::skip_ws(data, root_end) != data.len() {
+            return None;
+        }
+        Some(Doc {
+            root: (root_start as u32, root_end as u32),
+            is_object: true,
+            entries,
+            versions,
+        })
+    }
+
+    /// The original code path: one sonic-rs validation pass, then lazy
+    /// iteration. Used when the fast path rejects the input, so errors keep
+    /// their original messages.
+    fn build_slow(data: &[u8]) -> sonic_rs::Result<Doc> {
+        let root: LazyValue = sonic_rs::from_slice(data)?;
+        let root_position = lazy_position(data, &root);
+        let mut doc = Doc {
+            root: root_position,
+            is_object: root.is_object(),
+            entries: Vec::new(),
+            versions: Versions::Absent,
+        };
+        for (key, value) in root.into_object_iter().into_iter().flatten().flatten() {
+            if matches!(doc.versions, Versions::Absent) && key == "versions" {
+                doc.versions = if value.is_object() {
+                    let position = lazy_position(data, &value);
+                    let entries = value
+                        .into_object_iter()
+                        .into_iter()
+                        .flatten()
+                        .flatten()
+                        .map(|(key, value)| Entry::owned(&key, lazy_position(data, &value)))
+                        .collect();
+                    doc.entries.push(Entry::owned(&key, position));
+                    Versions::Object(entries)
+                } else {
+                    doc.entries
+                        .push(Entry::owned(&key, lazy_position(data, &value)));
+                    Versions::NotObject
+                };
+                continue;
+            }
+            doc.entries
+                .push(Entry::owned(&key, lazy_position(data, &value)));
+        }
+        Ok(doc)
+    }
+}
+
+fn scan_versions(data: &[u8], start: usize, spans: &mut Spans) -> Option<(Vec<Entry>, usize)> {
+    let (raw_entries, end) = scan::scan_object_auto(data, start)?;
+    let mut entries = Vec::with_capacity(raw_entries.len());
+    for raw in &raw_entries {
+        let decoded = decode_key(data, raw.key_start as usize, raw.key_end as usize)?;
+        entries.push(Entry::from_raw(raw, decoded));
+    }
+    spans.push_entries(&raw_entries);
+    Some((entries, end))
+}
+
+/// Byte span of a lazy value that borrows from `data`, without the trailing
+/// whitespace that lazy iterators keep after numbers.
+pub(crate) fn lazy_position(data: &[u8], value: &LazyValue) -> (u32, u32) {
+    let raw = value.as_raw_str().trim_end_matches([' ', '\t', '\r', '\n']);
+    let offset = raw.as_ptr() as usize - data.as_ptr() as usize;
+    (offset as u32, (offset + raw.len()) as u32)
+}
+
+/// Decodes a JSON string token (with quotes).
+#[inline]
+pub(crate) fn decode_str(raw: &[u8]) -> Option<String> {
+    if raw.len() >= 2 && raw[0] == b'"' {
+        let inner = &raw[1..raw.len() - 1];
+        if memchr::memchr(b'\\', inner).is_none() {
+            return String::from_utf8(inner.to_vec()).ok();
+        }
+    }
+    sonic_rs::from_slice(raw).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn keys(doc: &Doc, data: &[u8]) -> Vec<String> {
+        doc.entries.iter().map(|e| e.key_string(data)).collect()
+    }
+
+    #[test]
+    fn fast_and_slow_paths_agree() {
+        let docs = [
+            &br#"{"a":1,"versions":{"1.0.0":{"v":1},"2.0.0":null},"b":"x"}"#[..],
+            br#" {"versions":{"1.0":[1, 2] , "x" : 1.5e+10 },"versions":1} "#,
+            br#"{"versions":[],"versions":{}}"#,
+            br#"{}"#,
+        ];
+        for data in docs {
+            let fast = Doc::build_fast(data).expect("fast path");
+            let slow = Doc::build_slow(data).unwrap();
+            assert_eq!(fast.root, slow.root);
+            assert_eq!(keys(&fast, data), keys(&slow, data));
+            let spans = |doc: &Doc| doc.entries.iter().map(Entry::position).collect::<Vec<_>>();
+            assert_eq!(spans(&fast), spans(&slow));
+            match (&fast.versions, &slow.versions) {
+                (Versions::Object(a), Versions::Object(b)) => {
+                    let a: Vec<_> = a
+                        .iter()
+                        .map(|e| (e.key_string(data), e.position()))
+                        .collect();
+                    let b: Vec<_> = b
+                        .iter()
+                        .map(|e| (e.key_string(data), e.position()))
+                        .collect();
+                    assert_eq!(a, b);
+                }
+                (Versions::NotObject, Versions::NotObject)
+                | (Versions::Absent, Versions::Absent) => {}
+                _ => panic!("versions mismatch"),
+            }
+        }
+    }
+
+    #[test]
+    fn fast_path_rejects_invalid_json() {
+        for data in [
+            &br#"{"versions":{"unused":{"bad":tru}}}"#[..],
+            br#"{"versions":{"unused":{"bad":"\q"}}}"#,
+            br#"{"versions":{"unused":{"bad":01}}}"#,
+            br#"{"versions":{}} trailing"#,
+            b"{\"a\":\"\x01\"}",
+            b"{\"\xff\":1}",
+            br#"{"a":1,}"#,
+            br#"[1]"#,
+        ] {
+            assert!(
+                Doc::build_fast(data).is_none(),
+                "{}",
+                String::from_utf8_lossy(data)
+            );
+        }
+    }
+
+    #[test]
+    fn validates_large_documents_in_parallel() {
+        let entry = format!(r#"{{"name":"x","readme":"{}"}}"#, "y".repeat(1000));
+        let mut data = String::from(r#"{"versions":{"#);
+        for i in 0..2000 {
+            if i > 0 {
+                data.push(',');
+            }
+            data.push_str(&format!(r#""{i}.0.0":{entry}"#));
+        }
+        data.push_str("}}");
+        let doc = Doc::build_fast(data.as_bytes()).unwrap();
+        let Versions::Object(entries) = &doc.versions else {
+            panic!("versions should be an object")
+        };
+        assert_eq!(entries.len(), 2000);
+        let invalid = data.replacen(r#""name":"x""#, r#""name":x"#, 1);
+        assert!(Doc::build_fast(invalid.as_bytes()).is_none());
+    }
+
+    #[test]
+    fn splits_objects_larger_than_the_scan_window() {
+        let large = |n: usize| {
+            let mut object = String::from("{");
+            for i in 0..n {
+                if i > 0 {
+                    object.push(',');
+                }
+                object.push_str(&format!(r#""k{i}":"{}""#, "z".repeat(1000)));
+            }
+            object.push('}');
+            object
+        };
+        // A small object followed by more than a window of data, then an
+        // object that spans more than a window.
+        let data = format!(
+            r#"{{"dist-tags":{{"latest":"1.0.0"}},"a":{},"b":{},"c":1}}"#,
+            large(4500),
+            large(4500)
+        );
+        let doc = Doc::build_fast(data.as_bytes()).unwrap();
+        let slow = Doc::build_slow(data.as_bytes()).unwrap();
+        let spans = |doc: &Doc| doc.entries.iter().map(Entry::position).collect::<Vec<_>>();
+        assert_eq!(spans(&doc), spans(&slow));
+        assert_eq!(keys(&doc, data.as_bytes()), ["dist-tags", "a", "b", "c"]);
+        for (from, to) in [
+            (r#""latest":"1.0.0""#, r#""latest":1.0.0"#),
+            (r#""k4499":"z"#, r#""k4499":z"#),
+            (r#""c":1"#, r#""c":01"#),
+        ] {
+            let invalid = data.replacen(from, to, 1);
+            assert!(Doc::build_fast(invalid.as_bytes()).is_none(), "{to}");
+        }
+    }
+}
