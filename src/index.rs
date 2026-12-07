@@ -20,20 +20,20 @@ use sonic_rs::{JsonValueTrait, LazyValue};
 
 use crate::scan::{self, ObjectScanner, RawEntry};
 
-/// Documents below this size are validated by one sequential sonic-rs pass,
-/// and indexed on first use. Waking the rayon pool costs more than it saves
-/// below a few hundred kilobytes.
-const LARGE_DOCUMENT: usize = 512 * 1024;
-/// The scanners and spans store offsets as `u32`.
-pub(crate) const MAX_INDEXED_BYTES: usize = u32::MAX as usize;
-
-/// Whether `Package::new` should validate through the index. With a single
-/// thread, the split costs more than one sonic-rs pass.
-pub(crate) fn validate_in_parallel(len: usize) -> bool {
-    (LARGE_DOCUMENT..=MAX_INDEXED_BYTES).contains(&len) && rayon::current_num_threads() > 1
-}
-/// Validate on the rayon pool when the spans add up to more than this.
+/// Waking the rayon pool costs more than it saves below a few hundred
+/// kilobytes, and a single thread gains nothing from the split.
 const PARALLEL_THRESHOLD: usize = 512 * 1024;
+
+#[inline]
+fn pays_to_parallelize(bytes: usize) -> bool {
+    bytes >= PARALLEL_THRESHOLD && rayon::current_num_threads() > 1
+}
+
+/// Whether `Package::new` should validate through the index. Otherwise one
+/// sonic-rs pass validates the document, and the index is built on first use.
+pub(crate) fn validate_in_parallel(len: usize) -> bool {
+    len <= scan::MAX_INDEXED_BYTES && pays_to_parallelize(len)
+}
 /// Bytes per rayon task.
 const BATCH_BYTES: usize = 64 * 1024;
 
@@ -125,22 +125,18 @@ impl Spans {
     }
 
     /// Skips the value at `start` and adds it. Returns the end of the value.
-    /// Objects larger than `PARALLEL_SCAN_BYTES` are split into entries, so
-    /// that both the scan and the validation run in parallel.
+    /// Large objects are split into entries, so that both the scan and the
+    /// validation run in parallel.
     pub(crate) fn skip_value(&mut self, data: &[u8], start: usize) -> Option<usize> {
-        if data.get(start) == Some(&b'{') && data.len() - start > scan::PARALLEL_SCAN_BYTES {
-            // Look for the end near `start` first: the parallel scan reads
-            // the rest of the document.
-            let window = &data[..start + scan::PARALLEL_SCAN_BYTES];
-            if let Some(end) = scan::skip_container(window, start) {
-                self.push(start, end);
+        let end = match scan::extent(data, start) {
+            scan::Extent::Large => {
+                let (entries, end) = scan::scan_object_par(data, start)?;
+                self.push_entries(&entries);
                 return Some(end);
             }
-            let (entries, end) = scan::scan_object_par(data, start)?;
-            self.push_entries(&entries);
-            return Some(end);
-        }
-        let end = scan::skip_value(data, start)?;
+            scan::Extent::Ends(end) => end,
+            scan::Extent::Small => scan::skip_value(data, start)?,
+        };
         self.push(start, end);
         Some(end)
     }
@@ -181,24 +177,23 @@ impl Spans {
 
     /// Returns true when every span is valid.
     pub(crate) fn validate(&self, data: &[u8]) -> bool {
-        if self.bytes < PARALLEL_THRESHOLD {
+        if !pays_to_parallelize(self.bytes) {
             return self.spans.iter().all(|span| span.is_valid(data));
         }
-        let mut bounds = vec![0];
-        let mut acc = 0;
+        let mut windows = Vec::new();
+        let (mut first, mut acc) = (0, 0);
         for (i, span) in self.spans.iter().enumerate() {
             acc += (span.end - span.start) as usize;
             if acc >= BATCH_BYTES {
-                bounds.push(i + 1);
-                acc = 0;
+                windows.push((first, i + 1));
+                (first, acc) = (i + 1, 0);
             }
         }
-        if *bounds.last().unwrap() != self.spans.len() {
-            bounds.push(self.spans.len());
+        if first < self.spans.len() {
+            windows.push((first, self.spans.len()));
         }
         // Start the largest tasks first, so that a large span does not run
         // alone at the end.
-        let mut windows: Vec<(usize, usize)> = bounds.windows(2).map(|w| (w[0], w[1])).collect();
         windows.sort_unstable_by_key(|&(a, b)| {
             std::cmp::Reverse(self.spans[b - 1].end - self.spans[a].start)
         });
@@ -224,8 +219,8 @@ pub(crate) fn decode_key(
     Some(Some(key.into_boxed_str()))
 }
 
-/// Compares the key of a scanned entry with `key`. `None` when the key has
-/// escapes that do not decode.
+/// Compares the key of a scanned entry with `key`. `None` when a key longer
+/// than `key` has escapes that do not decode.
 #[inline]
 pub(crate) fn key_matches(
     data: &[u8],
@@ -234,11 +229,11 @@ pub(crate) fn key_matches(
     key: &str,
 ) -> Option<bool> {
     let inner = &data[key_start + 1..key_end - 1];
-    if memchr::memchr(b'\\', inner).is_none() {
-        return Some(inner == key.as_bytes());
+    // An escape makes the raw key longer than the key it decodes to.
+    if inner.len() <= key.len() {
+        return Some(inner == key.as_bytes() && memchr::memchr(b'\\', inner).is_none());
     }
-    let decoded: String = sonic_rs::from_slice(&data[key_start..key_end]).ok()?;
-    Some(decoded == key)
+    Some(decode_key(data, key_start, key_end)?.is_some_and(|decoded| *decoded == *key))
 }
 
 /// An object entry of a validated document.
@@ -252,14 +247,24 @@ pub(crate) struct Entry {
 }
 
 impl Entry {
-    fn from_raw(raw: &RawEntry, decoded: Option<Box<str>>) -> Self {
+    /// An entry whose key span includes its quotes.
+    fn scanned(
+        (key_start, key_end): (usize, usize),
+        (start, end): (usize, usize),
+        decoded: Option<Box<str>>,
+    ) -> Self {
         Entry {
-            key_start: raw.key_start as usize + 1,
-            key_end: raw.key_end as usize - 1,
+            key_start: key_start + 1,
+            key_end: key_end - 1,
             decoded,
-            start: raw.start as usize,
-            end: raw.end as usize,
+            start,
+            end,
         }
+    }
+
+    fn from_raw(raw: &RawEntry, decoded: Option<Box<str>>) -> Self {
+        let key = (raw.key_start as usize, raw.key_end as usize);
+        Self::scanned(key, (raw.start as usize, raw.end as usize), decoded)
     }
 
     fn owned(key: &str, (start, end): (usize, usize)) -> Self {
@@ -319,19 +324,15 @@ pub(crate) struct Doc {
 impl Doc {
     /// Validates `data` and indexes it.
     pub(crate) fn build(data: &[u8]) -> sonic_rs::Result<Doc> {
-        if data.len() <= MAX_INDEXED_BYTES {
-            if let Some(doc) = Self::build_fast(data) {
-                return Ok(doc);
-            }
+        match Self::build_fast(data) {
+            Some(doc) => Ok(doc),
+            None => Self::build_slow(data),
         }
-        Self::build_slow(data)
     }
 
     /// Indexes a document that has passed `sonic_rs::from_slice`.
     pub(crate) fn index_validated(data: &[u8]) -> Doc {
-        (data.len() <= MAX_INDEXED_BYTES)
-            .then(|| Self::scan(data, &mut Spans::disabled()))
-            .flatten()
+        Self::scan(data, &mut Spans::disabled())
             .or_else(|| Self::build_slow(data).ok())
             .unwrap_or(Doc {
                 root: (0, 0),
@@ -344,7 +345,7 @@ impl Doc {
     /// The first root entry with `key`.
     #[inline]
     pub(crate) fn get(&self, data: &[u8], key: &str) -> Option<&Entry> {
-        self.entries.iter().find(|e| e.key(data) == key.as_bytes())
+        find(&self.entries, data, key)
     }
 
     fn build_fast(data: &[u8]) -> Option<Doc> {
@@ -380,13 +381,7 @@ impl Doc {
                 spans.skip_value(data, start)?
             };
             scanner.finish_value(end).ok()?;
-            let raw = RawEntry {
-                key_start: key_start as u32,
-                key_end: key_end as u32,
-                start: start as u32,
-                end: end as u32,
-            };
-            entries.push(Entry::from_raw(&raw, decoded));
+            entries.push(Entry::scanned((key_start, key_end), (start, end), decoded));
         }
         let root_end = scanner.end?;
         if scan::skip_ws(data, root_end) != data.len() {
@@ -413,9 +408,10 @@ impl Doc {
             versions: Versions::Absent,
         };
         for (key, value) in root.into_object_iter().into_iter().flatten().flatten() {
+            doc.entries
+                .push(Entry::owned(&key, lazy_position(data, &value)));
             if matches!(doc.versions, Versions::Absent) && key == "versions" {
                 doc.versions = if value.is_object() {
-                    let position = lazy_position(data, &value);
                     let entries = value
                         .into_object_iter()
                         .into_iter()
@@ -423,17 +419,11 @@ impl Doc {
                         .flatten()
                         .map(|(key, value)| Entry::owned(&key, lazy_position(data, &value)))
                         .collect();
-                    doc.entries.push(Entry::owned(&key, position));
                     Versions::Object(entries)
                 } else {
-                    doc.entries
-                        .push(Entry::owned(&key, lazy_position(data, &value)));
                     Versions::NotObject
                 };
-                continue;
             }
-            doc.entries
-                .push(Entry::owned(&key, lazy_position(data, &value)));
         }
         Ok(doc)
     }
@@ -448,6 +438,12 @@ fn scan_versions(data: &[u8], start: usize, spans: &mut Spans) -> Option<(Vec<En
     }
     spans.push_entries(&raw_entries);
     Some((entries, end))
+}
+
+/// The first entry with `key`.
+#[inline]
+pub(crate) fn find<'e>(entries: &'e [Entry], data: &[u8], key: &str) -> Option<&'e Entry> {
+    entries.iter().find(|e| e.key(data) == key.as_bytes())
 }
 
 /// Byte span of a lazy value that borrows from `data`, without the trailing

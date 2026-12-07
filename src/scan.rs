@@ -47,19 +47,47 @@ fn escaped_bits(prev_escaped: &mut u64, backslash: u64) -> u64 {
     (EVEN_BITS ^ invert_mask) & follows_escape
 }
 
-/// Offset of the first unescaped quote in a 64-byte block.
+/// Loads a 64-byte block.
 #[inline(always)]
-fn string_block(block: &[u8], prev_escaped: &mut u64) -> Option<usize> {
+fn load(block: &[u8]) -> u8x64 {
     debug_assert!(block.len() >= 64);
     // SAFETY: callers pass at least 64 bytes.
-    let v = unsafe { u8x64::from_slice_unaligned_unchecked(block) };
+    unsafe { u8x64::from_slice_unaligned_unchecked(block) }
+}
+
+/// The unescaped quotes of a block.
+#[inline(always)]
+fn unescaped_quotes(v: &u8x64, prev_escaped: &mut u64) -> u64 {
     let backslash = v.eq(&u8x64::splat(b'\\')).bitmask();
     let escaped = if backslash != 0 {
         escaped_bits(prev_escaped, backslash)
     } else {
         std::mem::take(prev_escaped)
     };
-    let quote = v.eq(&u8x64::splat(b'"')).bitmask() & !escaped;
+    v.eq(&u8x64::splat(b'"')).bitmask() & !escaped
+}
+
+/// The bytes of a block inside strings, quotes included at the start.
+#[inline(always)]
+fn in_string(quote: u64, prev_instring: &mut u64) -> u64 {
+    let instring = prefix_xor(quote) ^ *prev_instring;
+    *prev_instring = ((instring as i64) >> 63) as u64;
+    instring
+}
+
+/// `data[from..to]`, shorter than 64 bytes, padded with zeros, which are not
+/// structural and keep the string state.
+#[inline(always)]
+fn padded(data: &[u8], from: usize, to: usize) -> [u8; 64] {
+    let mut tail = [0u8; 64];
+    tail[..to - from].copy_from_slice(&data[from..to]);
+    tail
+}
+
+/// Offset of the first unescaped quote in a 64-byte block.
+#[inline(always)]
+fn string_block(block: &[u8], prev_escaped: &mut u64) -> Option<usize> {
+    let quote = unescaped_quotes(&load(block), prev_escaped);
     (quote != 0).then(|| quote.trailing_zeros() as usize)
 }
 
@@ -74,15 +102,14 @@ pub(crate) fn skip_string(data: &[u8], i: usize) -> Option<usize> {
         }
         pos += 64;
     }
-    let mut tail = [0u8; 64];
     let n = data.len() - pos;
-    tail[..n].copy_from_slice(&data[pos..]);
-    match string_block(&tail, &mut prev_escaped) {
+    match string_block(&padded(data, pos, data.len()), &mut prev_escaped) {
         Some(end) if end < n => Some(pos + end + 1),
         _ => None,
     }
 }
 
+#[derive(Default)]
 struct ContainerState {
     prev_instring: u64,
     prev_escaped: u64,
@@ -94,18 +121,9 @@ struct ContainerState {
 /// when the container ends inside this block.
 #[inline(always)]
 fn container_block(block: &[u8], state: &mut ContainerState, left: u8, right: u8) -> Option<usize> {
-    debug_assert!(block.len() >= 64);
-    // SAFETY: callers pass at least 64 bytes.
-    let v = unsafe { u8x64::from_slice_unaligned_unchecked(block) };
-    let backslash = v.eq(&u8x64::splat(b'\\')).bitmask();
-    let escaped = if backslash != 0 {
-        escaped_bits(&mut state.prev_escaped, backslash)
-    } else {
-        std::mem::take(&mut state.prev_escaped)
-    };
-    let quote = v.eq(&u8x64::splat(b'"')).bitmask() & !escaped;
-    let instring = prefix_xor(quote) ^ state.prev_instring;
-    state.prev_instring = ((instring as i64) >> 63) as u64;
+    let v = load(block);
+    let quote = unescaped_quotes(&v, &mut state.prev_escaped);
+    let instring = in_string(quote, &mut state.prev_instring);
     let opens = v.eq(&u8x64::splat(left)).bitmask() & !instring;
     let mut closes = v.eq(&u8x64::splat(right)).bitmask() & !instring;
     let opened_before = state.opened;
@@ -128,12 +146,7 @@ pub(crate) fn skip_container(data: &[u8], i: usize) -> Option<usize> {
         b'[' => (b'[', b']'),
         _ => return None,
     };
-    let mut state = ContainerState {
-        prev_instring: 0,
-        prev_escaped: 0,
-        opened: 0,
-        closed: 0,
-    };
+    let mut state = ContainerState::default();
     let mut pos = i + 1;
     while pos + 64 <= data.len() {
         if let Some(n) = container_block(&data[pos..pos + 64], &mut state, left, right) {
@@ -141,11 +154,8 @@ pub(crate) fn skip_container(data: &[u8], i: usize) -> Option<usize> {
         }
         pos += 64;
     }
-    // Zero bytes are not structural, so padding the tail with them is safe.
-    let mut tail = [0u8; 64];
     let n = data.len() - pos;
-    tail[..n].copy_from_slice(&data[pos..]);
-    match container_block(&tail, &mut state, left, right) {
+    match container_block(&padded(data, pos, data.len()), &mut state, left, right) {
         Some(end) if end <= n => Some(pos + end),
         _ => None,
     }
@@ -162,9 +172,7 @@ pub(crate) fn skip_value(data: &[u8], i: usize) -> Option<usize> {
         b',' | b':' | b'}' | b']' => None,
         _ => {
             let mut j = i + 1;
-            while j < data.len()
-                && !matches!(data[j], b',' | b'}' | b']' | b' ' | b'\t' | b'\n' | b'\r')
-            {
+            while j < data.len() && !matches!(data[j], b',' | b'}' | b']') && !is_ws(data[j]) {
                 j += 1;
             }
             Some(j)
@@ -173,7 +181,7 @@ pub(crate) fn skip_value(data: &[u8], i: usize) -> Option<usize> {
 }
 
 /// One `"key": value` pair of an object. The key span includes its quotes.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct RawEntry {
     pub key_start: u32,
     pub key_end: u32,
@@ -198,36 +206,27 @@ impl RawEntry {
 pub(crate) struct ObjectScanner<'a> {
     data: &'a [u8],
     pos: usize,
-    done: bool,
     /// Index after the closing `}` once the scan has finished.
     pub end: Option<usize>,
 }
 
 impl<'a> ObjectScanner<'a> {
-    /// Returns `None` unless `data[start]` is `{`.
+    /// Returns `None` unless `data[start]` is `{` and `data` fits
+    /// `MAX_INDEXED_BYTES`.
     pub(crate) fn new(data: &'a [u8], start: usize) -> Option<Self> {
-        if data.get(start) != Some(&b'{') {
+        if data.len() > MAX_INDEXED_BYTES || data.get(start) != Some(&b'{') {
             return None;
         }
         let pos = skip_ws(data, start + 1);
-        let mut scanner = ObjectScanner {
-            data,
-            pos,
-            done: false,
-            end: None,
-        };
-        if data.get(pos) == Some(&b'}') {
-            scanner.done = true;
-            scanner.end = Some(pos + 1);
-        }
-        Some(scanner)
+        let end = (data.get(pos) == Some(&b'}')).then_some(pos + 1);
+        Some(ObjectScanner { data, pos, end })
     }
 
     /// Reads the next key and the start of its value. The caller must then
     /// call `finish_value` with the end of the value.
     #[inline]
     pub(crate) fn next_key(&mut self) -> Result<Option<(usize, usize, usize)>, ()> {
-        if self.done {
+        if self.end.is_some() {
             return Ok(None);
         }
         let data = self.data;
@@ -255,7 +254,6 @@ impl<'a> ObjectScanner<'a> {
                 Ok(())
             }
             Some(b'}') => {
-                self.done = true;
                 self.end = Some(next + 1);
                 Ok(())
             }
@@ -291,6 +289,9 @@ pub(crate) fn scan_object(data: &[u8], start: usize) -> Option<(Vec<RawEntry>, u
     Some((entries, scanner.end?))
 }
 
+/// Scanned offsets are `u32`, so the scanners reject longer documents and
+/// their callers fall back to sonic-rs.
+pub(crate) const MAX_INDEXED_BYTES: usize = u32::MAX as usize;
 /// Objects larger than this are split on the rayon pool.
 pub(crate) const PARALLEL_SCAN_BYTES: usize = 4 * 1024 * 1024;
 /// Bytes per chunk of the parallel scan.
@@ -299,9 +300,9 @@ const SCAN_CHUNK_BYTES: usize = 1024 * 1024;
 /// the group that holds the object's close, so a small object does not cost
 /// a scan of the rest of the document.
 const GROUP_CHUNKS_PER_THREAD: usize = 4;
-/// `scan_object_auto` looks for the object's close in this many bytes before
-/// it starts the parallel scan, whose first group can reach 64 MiB. A larger
-/// object wastes a few microseconds on the search.
+/// `extent` looks for the object's close in this many bytes, since
+/// the first group of the parallel scan can reach 64 MiB. A larger object
+/// wastes a few microseconds on the search.
 const PROBE_BYTES: usize = 64 * 1024;
 
 /// Depth bookkeeping of one chunk, for one assumption about whether the chunk
@@ -362,27 +363,15 @@ fn scan_chunk(data: &[u8], from: usize, to: usize) -> Chunk {
     let mut prev_escaped = (backslashes & 1) as u64;
     let mut prev_instring = 0u64;
     let mut tracks = [Track::default(), Track::default()];
-    let mut tail = [0u8; 64];
     let mut pos = from;
     while pos < to {
-        let block = if pos + 64 <= to {
-            &data[pos..pos + 64]
+        let v = if pos + 64 <= to {
+            load(&data[pos..pos + 64])
         } else {
-            // Zero padding is not structural and keeps the string state.
-            tail[..to - pos].copy_from_slice(&data[pos..to]);
-            &tail[..]
+            load(&padded(data, pos, to))
         };
-        // SAFETY: `block` has 64 bytes.
-        let v = unsafe { u8x64::from_slice_unaligned_unchecked(block) };
-        let backslash = v.eq(&u8x64::splat(b'\\')).bitmask();
-        let escaped = if backslash != 0 {
-            escaped_bits(&mut prev_escaped, backslash)
-        } else {
-            std::mem::take(&mut prev_escaped)
-        };
-        let quote = v.eq(&u8x64::splat(b'"')).bitmask() & !escaped;
-        let instring = prefix_xor(quote) ^ prev_instring;
-        prev_instring = ((instring as i64) >> 63) as u64;
+        let quote = unescaped_quotes(&v, &mut prev_escaped);
+        let instring = in_string(quote, &mut prev_instring);
         let open = v.eq(&u8x64::splat(b'{')).bitmask() | v.eq(&u8x64::splat(b'[')).bitmask();
         let close = v.eq(&u8x64::splat(b'}')).bitmask() | v.eq(&u8x64::splat(b']')).bitmask();
         let comma = v.eq(&u8x64::splat(b',')).bitmask();
@@ -423,7 +412,7 @@ pub(crate) fn scan_object_chunks(
 ) -> Option<(Vec<RawEntry>, usize)> {
     use rayon::prelude::*;
 
-    if data.get(start) != Some(&b'{') {
+    if data.len() > MAX_INDEXED_BYTES || data.get(start) != Some(&b'{') {
         return None;
     }
     let from = start + 1;
@@ -520,15 +509,33 @@ pub(crate) fn scan_object_chunks(
     Some((entries, close + 1))
 }
 
-/// `scan_object_par` for an object that extends past `PROBE_BYTES` with more
-/// than `PARALLEL_SCAN_BYTES` after it, `scan_object` otherwise.
-pub(crate) fn scan_object_auto(data: &[u8], start: usize) -> Option<(Vec<RawEntry>, usize)> {
-    if data.len() - start > PARALLEL_SCAN_BYTES
-        && skip_container(&data[..start + PROBE_BYTES], start).is_none()
-    {
-        return scan_object_par(data, start);
+/// Which scanner suits the value at `start`.
+pub(crate) enum Extent {
+    /// An object with more than `PARALLEL_SCAN_BYTES` after its `{` that
+    /// does not close within `PROBE_BYTES`: worth the parallel scan.
+    Large,
+    /// Such an object that closed within `PROBE_BYTES`, at this index.
+    Ends(usize),
+    /// Any other value, not scanned yet.
+    Small,
+}
+
+pub(crate) fn extent(data: &[u8], start: usize) -> Extent {
+    if data.get(start) != Some(&b'{') || data.len() - start <= PARALLEL_SCAN_BYTES {
+        return Extent::Small;
     }
-    scan_object(data, start)
+    match skip_container(&data[..start + PROBE_BYTES], start) {
+        Some(end) => Extent::Ends(end),
+        None => Extent::Large,
+    }
+}
+
+/// `scan_object_par` for large objects, `scan_object` otherwise.
+pub(crate) fn scan_object_auto(data: &[u8], start: usize) -> Option<(Vec<RawEntry>, usize)> {
+    match extent(data, start) {
+        Extent::Large => scan_object_par(data, start),
+        Extent::Ends(_) | Extent::Small => scan_object(data, start),
+    }
 }
 
 #[cfg(test)]
@@ -569,25 +576,10 @@ mod tests {
     }
 
     fn par_matches_sequential(data: &[u8], start: usize) {
-        let seq = scan_object(data, start).map(|(e, end)| {
-            (
-                e.iter()
-                    .map(|e| (e.key_start, e.key_end, e.start, e.end))
-                    .collect::<Vec<_>>(),
-                end,
-            )
-        });
+        let seq = scan_object(data, start);
         for chunk_bytes in [1, 7, 64, 100, 997, 1 << 20] {
             for group_chunks in [1, 3, 64] {
-                let par =
-                    scan_object_chunks(data, start, chunk_bytes, group_chunks).map(|(e, end)| {
-                        (
-                            e.iter()
-                                .map(|e| (e.key_start, e.key_end, e.start, e.end))
-                                .collect::<Vec<_>>(),
-                            end,
-                        )
-                    });
+                let par = scan_object_chunks(data, start, chunk_bytes, group_chunks);
                 assert_eq!(
                     seq, par,
                     "chunk_bytes {chunk_bytes} group_chunks {group_chunks}"
@@ -633,15 +625,6 @@ mod tests {
 
     #[test]
     fn auto_scan_matches_sequential_past_the_probe() {
-        type Scan = Option<(Vec<(u32, u32, u32, u32)>, usize)>;
-        let spans = |scan: Option<(Vec<RawEntry>, usize)>| -> Scan {
-            scan.map(|(entries, end)| {
-                let entries = entries
-                    .iter()
-                    .map(|e| (e.key_start, e.key_end, e.start, e.end));
-                (entries.collect(), end)
-            })
-        };
         let rest = format!(r#","rest":"{}"}}"#, "z".repeat(PARALLEL_SCAN_BYTES));
         // An object that ends in the probe window, then one that does not.
         let small = r#"{"a":1,"b":{"c":"}"},"d":[1,{"e":2}]}"#.to_string();
@@ -653,10 +636,10 @@ mod tests {
             let data = format!(r#"{{"tags":{object}{rest}"#);
             let data = data.as_bytes();
             assert!(data.len() - 8 > PARALLEL_SCAN_BYTES);
-            let auto = spans(scan_object_auto(data, 8));
+            let auto = scan_object_auto(data, 8);
             assert!(auto.is_some());
-            assert_eq!(auto, spans(scan_object(data, 8)));
-            assert_eq!(auto, spans(scan_object_par(data, 8)));
+            assert_eq!(auto, scan_object(data, 8));
+            assert_eq!(auto, scan_object_par(data, 8));
         }
     }
 }

@@ -37,12 +37,12 @@ pub(crate) fn build_pointers(paths: &[String]) -> Vec<PointerNode> {
 /// reject longer documents instead of returning truncated offsets.
 #[inline]
 pub(crate) fn check_position_range(len: usize) -> Result<()> {
-    if len > u32::MAX as usize {
+    if len > scan::MAX_INDEXED_BYTES {
         return Err(napi::Error::new(
             Status::InvalidArg,
             format!(
                 "byte positions are 32-bit, so the document must not exceed {} bytes",
-                u32::MAX
+                scan::MAX_INDEXED_BYTES
             ),
         ));
     }
@@ -123,15 +123,17 @@ pub fn detect_set_property_position(
                 end: start,
             })
         }
-        Err(e) if e.is_not_found() => Ok(SetPropertyPositionResult {
-            kind: SetPropertyKind::ParentNotFound,
-            previous: None,
-            start: 0,
-            end: 0,
-        }),
+        Err(e) if e.is_not_found() => Ok(PARENT_NOT_FOUND_RESULT),
         Err(e) => Err(napi::Error::new(Status::InvalidArg, e.to_string())),
     }
 }
+
+const PARENT_NOT_FOUND_RESULT: SetPropertyPositionResult = SetPropertyPositionResult {
+    kind: SetPropertyKind::ParentNotFound,
+    previous: None,
+    start: 0,
+    end: 0,
+};
 
 #[derive(Debug)]
 #[napi(string_enum)]
@@ -190,19 +192,40 @@ pub fn detect_delete_property_position(
         Err(e) => return Err(napi::Error::new(Status::InvalidArg, e.to_string())),
     };
 
+    // Reuse the parent validation performed by get().
+    let start = get_value_position(data, &parent).0 + 1;
+    let entries = parent
+        .into_object_iter()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|(key, value)| {
+            let matches = key == delete_property.as_str();
+            Some((matches, get_value_position(data, &value).1))
+        });
+    locate_delete(data, start, entries).ok_or_else(|| {
+        napi::Error::new(
+            Status::InvalidArg,
+            "Invalid JSON format, trailing comma not found",
+        )
+    })
+}
+
+/// Locates the property to delete among the entries of one object, given in
+/// order as `(key matches, value end)`, with `start` just after the `{`.
+/// Returns `None` when an entry is `None`, or when no comma follows a
+/// property deleted from the start.
+fn locate_delete(
+    data: &[u8],
+    mut start: u32,
+    entries: impl IntoIterator<Item = Option<(bool, u32)>>,
+) -> Option<DeletePropertyPositionResult> {
     let mut has_previous = false;
     let mut has_next = false;
     let mut found_position: Option<(u32, u32)> = None;
-    // { "foo": "bar" }
-    //  ^
-    //  start
-    let mut start = get_value_position(data, &parent).0 + 1;
-
-    // Reuse the parent validation performed by get().
-    for (key, value) in parent.into_object_iter().into_iter().flatten().flatten() {
-        let (_, end) = get_value_position(data, &value);
-
-        if key == delete_property.as_str() {
+    for entry in entries {
+        let (matches, end) = entry?;
+        if matches {
             // found the property
             // { "foo": "bar", "baz": "qux", "next": "next" }
             //               ^            ^
@@ -227,49 +250,22 @@ pub fn detect_delete_property_position(
     }
 
     let Some((start, end)) = found_position else {
-        return Ok(NOT_FOUND_RESULT);
+        return Some(NOT_FOUND_RESULT);
     };
-
-    // has previous: delete from middle
-    if has_previous {
-        return Ok(DeletePropertyPositionResult {
-            kind: DeletePropertyKind::FoundAtMiddle,
-            start,
-            end,
-        });
-    }
-
-    // has next: delete from start, include trailing comma
-    if has_next {
-        // move end to the nearest position of the trailing comma
+    let (kind, end) = if has_previous {
+        // delete from the middle
+        (DeletePropertyKind::FoundAtMiddle, end)
+    } else if has_next {
+        // delete from the start, through the trailing comma
         // { "baz": "qux"      , "next": "next" }
-        //  ^           ^
-        //  start,      end
-        //                     ^
-        //                     new_end
-        let new_end = data[end as usize..]
-            .iter()
-            .position(|&b| b == b',')
-            .ok_or_else(|| {
-                napi::Error::new(
-                    Status::InvalidArg,
-                    "Invalid JSON format, trailing comma not found",
-                )
-            })?;
-
-        return Ok(DeletePropertyPositionResult {
-            kind: DeletePropertyKind::FoundAtStart,
-            start,
-            end: end + new_end as u32 + 1,
-        });
-    }
-
-    // only one property
-    Ok(DeletePropertyPositionResult {
-        kind: DeletePropertyKind::FoundAndOnlyOne,
-        start,
-        end,
-    })
+        //  ^           ^      ^
+        //  start       end    new end
+        let comma = memchr::memchr(b',', &data[end as usize..])?;
+        (DeletePropertyKind::FoundAtStart, end + comma as u32 + 1)
+    } else {
+        (DeletePropertyKind::FoundAndOnlyOne, end)
+    };
+    Some(DeletePropertyPositionResult { kind, start, end })
 }
 
 #[napi]
@@ -311,12 +307,11 @@ pub fn get_in(data: &[u8], paths: Vec<String>) -> Result<Option<GetInResult>> {
     }
 }
 
-/// Callers check `check_position_range` first, so the offsets fit in `u32`.
+/// `index::lazy_position` for JavaScript. Callers check
+/// `check_position_range` first, so the offsets fit in `u32`.
 pub(crate) fn get_value_position(data: &[u8], value: &LazyValue) -> (u32, u32) {
-    // Lazy iterators can include trailing whitespace when skipping numbers.
-    let raw = value.as_raw_str().trim_end_matches([' ', '\t', '\r', '\n']);
-    let offset = raw.as_ptr() as usize - data.as_ptr() as usize;
-    (offset as u32, (offset + raw.len()) as u32)
+    let (start, end) = index::lazy_position(data, value);
+    (start as u32, end as u32)
 }
 
 // ─── Fast paths ──────────────────────────────────────────────────────
@@ -328,20 +323,16 @@ pub(crate) fn get_value_position(data: &[u8], value: &LazyValue) -> (u32, u32) {
 // return `None` for anything unusual (a non-object on the path, invalid
 // JSON), so the callers fall back to the sonic-rs path and its exact errors.
 
-/// Walks `keys` from the root object. Returns `Ok(start)` of the value at
-/// the end of the path, or `Err(level)` when the key at `level` is missing.
-/// Every entry passed on the way is added to `spans`.
-fn walk(
-    data: &[u8],
-    keys: &[String],
-    spans: &mut Spans,
-) -> Option<std::result::Result<usize, usize>> {
+/// Walks `keys` from the root object. Returns `Some(start)` of the value at
+/// the end of the path, or `None` when a key is missing. Every entry passed
+/// on the way is added to `spans`.
+fn walk(data: &[u8], keys: &[String], spans: &mut Spans) -> Option<Option<usize>> {
     let mut pos = scan::skip_ws(data, 0);
-    for (level, key) in keys.iter().enumerate() {
+    for key in keys {
         let mut scanner = ObjectScanner::new(data, pos)?;
         loop {
             let Some((key_start, key_end, start)) = scanner.next_key().ok()? else {
-                return Some(Err(level));
+                return Some(None);
             };
             spans.push(key_start, key_end);
             if index::key_matches(data, key_start, key_end, key)? {
@@ -352,18 +343,15 @@ fn walk(
             scanner.finish_value(end).ok()?;
         }
     }
-    Some(Ok(pos))
+    Some(Some(pos))
 }
 
 /// `Some(None)` when the path is missing, `Some(Some(span))` when found.
 fn fast_get(data: &[u8], paths: &[String]) -> Option<Option<(u32, u32)>> {
-    if data.len() > index::MAX_INDEXED_BYTES {
-        return None;
-    }
     let mut spans = Spans::default();
     match walk(data, paths, &mut spans)? {
-        Err(_) => spans.validate(data).then_some(None),
-        Ok(start) => {
+        None => spans.validate(data).then_some(None),
+        Some(start) => {
             let end = spans.skip_value(data, start)?;
             spans
                 .validate(data)
@@ -373,50 +361,37 @@ fn fast_get(data: &[u8], paths: &[String]) -> Option<Option<(u32, u32)>> {
 }
 
 fn fast_set_property_position(data: &[u8], paths: &[String]) -> Option<SetPropertyPositionResult> {
-    if data.len() > index::MAX_INDEXED_BYTES {
-        return None;
-    }
-    let (parents, property) = paths.split_at(paths.len() - 1);
-    let property = &property[0];
+    let (property, parents) = paths.split_last()?;
     let mut spans = Spans::default();
-    let parent = match walk(data, parents, &mut spans)? {
-        Ok(parent) => parent,
-        Err(_) => {
-            return spans.validate(data).then_some(SetPropertyPositionResult {
-                kind: SetPropertyKind::ParentNotFound,
-                previous: None,
-                start: 0,
-                end: 0,
-            })
-        }
+    let Some(parent) = walk(data, parents, &mut spans)? else {
+        return spans.validate(data).then_some(PARENT_NOT_FOUND_RESULT);
     };
 
-    let (entries, matched, end) = scan_parent(data, parent, property)?;
-    let prefix = matched.map_or(entries.len(), |i| i + 1);
-    spans.push_entries(&entries[..prefix]);
+    let (entries, scanned) = scan_parent(data, parent, property)?;
+    spans.push_entries(&entries);
     if !spans.validate(data) {
         return None;
     }
-    if let Some(i) = matched {
-        // update existing property
-        return Some(SetPropertyPositionResult {
-            kind: SetPropertyKind::Update,
-            previous: None,
-            start: entries[i].start,
-            end: entries[i].end,
-        });
-    }
+    let end = match scanned {
+        Scanned::Matched => {
+            // update existing property
+            let entry = entries.last()?;
+            return Some(SetPropertyPositionResult {
+                kind: SetPropertyKind::Update,
+                previous: None,
+                start: entry.start,
+                end: entry.end,
+            });
+        }
+        Scanned::Closed(end) => end,
+    };
 
     // add property to the end of the parent, before its "}"
-    let start = end? as u32 - 1;
+    let start = end as u32 - 1;
     let previous = match entries.last() {
-        Some(last) => {
-            let (key_start, key_end) = (last.key_start as usize, last.key_end as usize);
-            Some(match index::decode_key(data, key_start, key_end)? {
-                Some(key) => key.into_string(),
-                None => String::from_utf8(data[key_start + 1..key_end - 1].to_vec()).ok()?,
-            })
-        }
+        Some(last) => Some(index::decode_str(
+            &data[last.key_start as usize..last.key_end as usize],
+        )?),
         None => None,
     };
     Some(SetPropertyPositionResult {
@@ -431,53 +406,52 @@ fn fast_set_property_position(data: &[u8], paths: &[String]) -> Option<SetProper
 /// parallel scanner, so that an early match stays cheap.
 const SEQUENTIAL_PARENT_BYTES: usize = 1024 * 1024;
 
-/// Scans the entries of the parent object at `parent` until the first entry
-/// with `property`. Returns the scanned entries, the index of the match, and
-/// the end of the object when it was scanned to its end.
-fn scan_parent(
-    data: &[u8],
-    parent: usize,
-    property: &str,
-) -> Option<(Vec<RawEntry>, Option<usize>, Option<usize>)> {
+/// How `scan_parent` stopped.
+enum Scanned {
+    /// The last entry has the property.
+    Matched,
+    /// No entry has it; holds the index after the `}`.
+    Closed(usize),
+}
+
+#[inline]
+fn entry_matches(data: &[u8], entry: &RawEntry, key: &str) -> Option<bool> {
+    index::key_matches(data, entry.key_start as usize, entry.key_end as usize, key)
+}
+
+/// Scans the entries of the parent object at `parent` through the first
+/// entry with `property`.
+fn scan_parent(data: &[u8], parent: usize, property: &str) -> Option<(Vec<RawEntry>, Scanned)> {
     let mut scanner = ObjectScanner::new(data, parent)?;
     let mut entries = Vec::new();
     let large = data.len() - parent > scan::PARALLEL_SCAN_BYTES;
     while let Some(entry) = scanner.next_entry().ok()? {
         entries.push(entry);
-        let (key_start, key_end) = (entry.key_start as usize, entry.key_end as usize);
-        if index::key_matches(data, key_start, key_end, property)? {
-            let matched = entries.len() - 1;
-            return Some((entries, Some(matched), None));
+        if entry_matches(data, &entry, property)? {
+            return Some((entries, Scanned::Matched));
         }
         if large && entry.end as usize - parent > SEQUENTIAL_PARENT_BYTES {
-            let (entries, end) = scan::scan_object_par(data, parent)?;
-            let mut matched = None;
+            let (mut entries, end) = scan::scan_object_par(data, parent)?;
             for (i, entry) in entries.iter().enumerate() {
-                let (key_start, key_end) = (entry.key_start as usize, entry.key_end as usize);
-                if index::key_matches(data, key_start, key_end, property)? {
-                    matched = Some(i);
-                    break;
+                if entry_matches(data, entry, property)? {
+                    entries.truncate(i + 1);
+                    return Some((entries, Scanned::Matched));
                 }
             }
-            return Some((entries, matched, Some(end)));
+            return Some((entries, Scanned::Closed(end)));
         }
     }
-    Some((entries, None, scanner.end))
+    Some((entries, Scanned::Closed(scanner.end?)))
 }
 
 fn fast_delete_property_position(
     data: &[u8],
     paths: &[String],
 ) -> Option<DeletePropertyPositionResult> {
-    if data.len() > index::MAX_INDEXED_BYTES {
-        return None;
-    }
-    let (parents, property) = paths.split_at(paths.len() - 1);
-    let property = &property[0];
+    let (property, parents) = paths.split_last()?;
     let mut spans = Spans::default();
-    let parent = match walk(data, parents, &mut spans)? {
-        Ok(parent) => parent,
-        Err(_) => return spans.validate(data).then_some(NOT_FOUND_RESULT),
+    let Some(parent) = walk(data, parents, &mut spans)? else {
+        return spans.validate(data).then_some(NOT_FOUND_RESULT);
     };
 
     let (entries, _) = scan::scan_object_auto(data, parent)?;
@@ -485,56 +459,10 @@ fn fast_delete_property_position(
     if !spans.validate(data) {
         return None;
     }
-
-    // Same walk as `detect_delete_property_position`.
-    let mut has_previous = false;
-    let mut has_next = false;
-    let mut found_position: Option<(u32, u32)> = None;
-    let mut start = parent as u32 + 1;
-    for entry in &entries {
-        let end = entry.end;
-        if index::key_matches(
-            data,
-            entry.key_start as usize,
-            entry.key_end as usize,
-            property,
-        )? {
-            found_position = Some((start, end));
-            if has_previous {
-                break;
-            }
-        } else if found_position.is_none() {
-            has_previous = true;
-        } else {
-            has_next = true;
-            break;
-        }
-        start = end;
-    }
-
-    let Some((start, end)) = found_position else {
-        return Some(NOT_FOUND_RESULT);
-    };
-    if has_previous {
-        return Some(DeletePropertyPositionResult {
-            kind: DeletePropertyKind::FoundAtMiddle,
-            start,
-            end,
-        });
-    }
-    if has_next {
-        let new_end = memchr::memchr(b',', &data[end as usize..])?;
-        return Some(DeletePropertyPositionResult {
-            kind: DeletePropertyKind::FoundAtStart,
-            start,
-            end: end + new_end as u32 + 1,
-        });
-    }
-    Some(DeletePropertyPositionResult {
-        kind: DeletePropertyKind::FoundAndOnlyOne,
-        start,
-        end,
-    })
+    let entries = entries
+        .iter()
+        .map(|entry| Some((entry_matches(data, entry, property)?, entry.end)));
+    locate_delete(data, parent as u32 + 1, entries)
 }
 
 #[cfg(test)]

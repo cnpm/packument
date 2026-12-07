@@ -90,8 +90,9 @@ impl<'a> Package<'a> {
 
         // A duplicated version key keeps the position of its last entry.
         let mut remote: HashMap<&[u8], usize> = HashMap::with_capacity(entries.len());
+        let mut has_duplicates = false;
         for (i, entry) in entries.iter().enumerate() {
-            remote.insert(entry.key(data), i);
+            has_duplicates |= remote.insert(entry.key(data), i).is_some();
         }
 
         // remove the versions that exist in the local package but not in the remote package
@@ -107,7 +108,7 @@ impl<'a> Package<'a> {
         let mut added_versions = Vec::new();
         for (i, entry) in entries.iter().enumerate() {
             let key = entry.key(data);
-            if remote[key] == i && !local.contains(key) {
+            if (!has_duplicates || remote[key] == i) && !local.contains(key) {
                 added_versions.push((entry.key_string(data), entry.position()));
             }
         }
@@ -296,24 +297,21 @@ impl<'a> Package<'a> {
 
     fn lookup(&self, paths: &[String]) -> Option<(u32, u32)> {
         let data = self.data;
-        let first = self.doc().get(data, &paths[0])?;
-        let (entry, rest) = match (&self.doc().versions, paths.get(1)) {
-            (Versions::Object(versions), Some(version)) if paths[0] == "versions" => (
-                versions
-                    .iter()
-                    .find(|e| e.key(data) == version.as_bytes())?,
-                &paths[2..],
-            ),
+        let doc = self.doc();
+        let first = doc.get(data, &paths[0])?;
+        let (entry, rest) = match (&doc.versions, paths.get(1)) {
+            (Versions::Object(versions), Some(version)) if paths[0] == "versions" => {
+                (index::find(versions, data, version)?, &paths[2..])
+            }
             _ => (first, &paths[1..]),
         };
         if rest.is_empty() {
             return Some(entry.position());
         }
-        // The caller can write to the buffer after construction, so the
-        // checked `get` validates the bytes it walks.
+        // The checked `get` validates the bytes it walks, so a buffer changed
+        // against the documented contract cannot break memory safety.
         let value = sonic_rs::get(entry.value(data), json::build_pointers(rest)).ok()?;
-        let (start, end) = index::lazy_position(data, &value);
-        Some((start as u32, end as u32))
+        Some(json::get_value_position(data, &value))
     }
 
     fn get_record_by_key(&self, key: &str) -> Option<HashMap<String, String>> {
