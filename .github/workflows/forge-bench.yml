@@ -1,0 +1,148 @@
+name: Forge Bench
+permissions:
+  contents: read
+env:
+  APP_NAME: packument
+  CARGO_INCREMENTAL: '1'
+  # Forge v0.1.5 ships backends for Rust 1.100.1, 1.99.1 and nightly-2026-11-13.
+  FORGE_VERSION: v0.1.5
+  RUST_TOOLCHAIN: 1.100.1
+on:
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  bench:
+    strategy:
+      fail-fast: false
+      matrix:
+        settings:
+          - host: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            napi_flags: --use-napi-cross
+          - host: macos-latest
+            target: aarch64-apple-darwin
+            napi_flags: ''
+    name: ${{ matrix.settings.target }}
+    runs-on: ${{ matrix.settings.host }}
+    env:
+      TARGET: ${{ matrix.settings.target }}
+      NAPI_FLAGS: ${{ matrix.settings.napi_flags }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Setup Vite+
+        uses: voidzero-dev/setup-vp@cab1ab9eaff52d4857875f4f2c016e36af8f2c76 # v1.22.0
+        with:
+          cache: true
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: ${{ matrix.settings.target }}
+          components: llvm-tools
+      - name: Install Forge
+        run: |
+          curl -fsSL "https://raw.githubusercontent.com/0xtlt/forge/${FORGE_VERSION}/install.sh" | sh -s -- --version "$FORGE_VERSION"
+          echo "$HOME/.forge/bin" >> "$GITHUB_PATH"
+      - name: Show toolchains
+        run: |
+          rustc -vV
+          forge --forge-version
+          forge doctor
+      - name: Prepare
+        run: |
+          echo "OUT=$RUNNER_TEMP/forge-bench" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/forge-bench"
+          cargo fetch
+          node scripts/tsrs.js
+      - name: Build with LLVM (cold)
+        run: .github/forge-bench/build.sh llvm-cold cargo clean
+      - name: Rebuild with LLVM after an edit
+        run: .github/forge-bench/build.sh llvm-touch cargo touch
+      - name: Build with Forge (cold)
+        run: |
+          rm -rf "$HOME/.forge/store"
+          .github/forge-bench/build.sh forge-cold forge clean
+      - name: Rebuild with Forge after an edit
+        run: .github/forge-bench/build.sh forge-touch forge touch
+      - name: Build with Forge (cold target/, warm store)
+        run: .github/forge-bench/build.sh forge-store forge clean
+      - name: Test the Forge build
+        run: |
+          cp "$OUT/forge-cold.node" "$(ls "$APP_NAME".*.node)"
+          vp test
+      - name: Run benchmarks
+        run: |
+          # Interleave the two builds so runner noise hits both alike.
+          for round in 1 2 3; do
+            for variant in llvm forge; do
+              echo "::group::$variant round $round"
+              NAPI_RS_NATIVE_LIBRARY_PATH="$OUT/$variant-cold.node" node benchmark/bench_hot_paths.ts "$OUT/hot-$variant-$round.json"
+              echo "::endgroup::"
+            done
+          done
+      - name: Report
+        if: always()
+        run: |
+          {
+            echo "### $TARGET"
+            echo
+            echo "$(rustc --version), $(forge --forge-version)"
+            echo
+            node .github/forge-bench/report.ts "$OUT"
+          } > "$OUT/report.md"
+          cat "$OUT/report.md" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: forge-bench-${{ matrix.settings.target }}
+          path: ${{ runner.temp }}/forge-bench
+
+  comment:
+    name: Comment
+    if: always() && github.event_name == 'pull_request'
+    needs: bench
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+    steps:
+      - name: Download results
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: forge-bench-*
+          path: results
+      - name: Write comment
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          {
+            echo '## Forge vs LLVM'
+            echo
+            echo "Forge ${FORGE_VERSION} against cargo + LLVM on Rust ${RUST_TOOLCHAIN}, commit ${HEAD_SHA}."
+            for report in results/*/report.md; do
+              echo
+              cat "$report"
+            done
+          } > comment.md
+          cat comment.md
+      - name: Find existing comment
+        uses: peter-evans/find-comment@b30e6a3c0ed37e7c023ccd3f1db5c6c0b0c23aad # v4
+        id: find-comment
+        with:
+          issue-number: ${{ github.event.pull_request.number }}
+          comment-author: 'github-actions[bot]'
+          body-includes: '## Forge vs LLVM'
+      - name: Create or update comment
+        uses: peter-evans/create-or-update-comment@e8674b075228eee787fea43ef493e45ece1004c9 # v5
+        with:
+          comment-id: ${{ steps.find-comment.outputs.comment-id }}
+          issue-number: ${{ github.event.pull_request.number }}
+          body-path: comment.md
+          edit-mode: replace
