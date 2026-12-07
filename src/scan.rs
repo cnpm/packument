@@ -299,6 +299,10 @@ const SCAN_CHUNK_BYTES: usize = 1024 * 1024;
 /// the group that holds the object's close, so a small object does not cost
 /// a scan of the rest of the document.
 const GROUP_CHUNKS_PER_THREAD: usize = 4;
+/// `scan_object_auto` looks for the object's close in this many bytes before
+/// it starts the parallel scan, whose first group can reach 64 MiB. A larger
+/// object wastes a few microseconds on the search.
+const PROBE_BYTES: usize = 64 * 1024;
 
 /// Depth bookkeeping of one chunk, for one assumption about whether the chunk
 /// starts inside a string. Depths are relative to the chunk start.
@@ -516,13 +520,15 @@ pub(crate) fn scan_object_chunks(
     Some((entries, close + 1))
 }
 
-/// `scan_object` for small objects, `scan_object_par` for large ones.
+/// `scan_object_par` for an object that extends past `PROBE_BYTES` with more
+/// than `PARALLEL_SCAN_BYTES` after it, `scan_object` otherwise.
 pub(crate) fn scan_object_auto(data: &[u8], start: usize) -> Option<(Vec<RawEntry>, usize)> {
-    if data.len() - start > PARALLEL_SCAN_BYTES {
-        scan_object_par(data, start)
-    } else {
-        scan_object(data, start)
+    if data.len() - start > PARALLEL_SCAN_BYTES
+        && skip_container(&data[..start + PROBE_BYTES], start).is_none()
+    {
+        return scan_object_par(data, start);
     }
+    scan_object(data, start)
 }
 
 #[cfg(test)]
@@ -622,6 +628,35 @@ mod tests {
         ] {
             assert!(scan_object(data, 0).is_none());
             par_matches_sequential(data, 0);
+        }
+    }
+
+    #[test]
+    fn auto_scan_matches_sequential_past_the_probe() {
+        type Scan = Option<(Vec<(u32, u32, u32, u32)>, usize)>;
+        let spans = |scan: Option<(Vec<RawEntry>, usize)>| -> Scan {
+            scan.map(|(entries, end)| {
+                let entries = entries
+                    .iter()
+                    .map(|e| (e.key_start, e.key_end, e.start, e.end));
+                (entries.collect(), end)
+            })
+        };
+        let rest = format!(r#","rest":"{}"}}"#, "z".repeat(PARALLEL_SCAN_BYTES));
+        // An object that ends in the probe window, then one that does not.
+        let small = r#"{"a":1,"b":{"c":"}"},"d":[1,{"e":2}]}"#.to_string();
+        let large = format!(
+            r#"{{"a":"{}","b":{{"c":[]}},"d":2}}"#,
+            "y".repeat(PROBE_BYTES)
+        );
+        for object in [small, large] {
+            let data = format!(r#"{{"tags":{object}{rest}"#);
+            let data = data.as_bytes();
+            assert!(data.len() - 8 > PARALLEL_SCAN_BYTES);
+            let auto = spans(scan_object_auto(data, 8));
+            assert!(auto.is_some());
+            assert_eq!(auto, spans(scan_object(data, 8)));
+            assert_eq!(auto, spans(scan_object_par(data, 8)));
         }
     }
 }

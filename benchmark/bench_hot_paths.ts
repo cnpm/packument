@@ -29,6 +29,9 @@ for (const file of ['a.json', 'npm.json', '@primer/react.json']) {
   const addedVersion = { name: parsed.name, version: '9999999.0.0' }
   const add = () => new JSONBuilder(data).setIn(['versions', addedVersion.version], addedVersion).build()
   const remove = () => new JSONBuilder(data).deleteIn(['versions', latest]).build()
+  const absentTag = 'packument-bench-absent'
+  const removeTag = () => new JSONBuilder(data).deleteIn(['dist-tags', 'latest']).build()
+  const removeAbsentTag = () => new JSONBuilder(data).deleteIn(['dist-tags', absentTag]).build()
 
   // Check complete manifests and positions outside the timed region.
   assert.equal(pkg.getLatestVersion()?.version, parsed.versions[latest].version)
@@ -45,6 +48,10 @@ for (const file of ['a.json', 'npm.json', '@primer/react.json']) {
   const remainingVersions = { ...parsed.versions }
   delete remainingVersions[latest]
   assert.deepEqual(JSON.parse(remove().toString()), { ...parsed, versions: remainingVersions })
+  const { latest: _latest, ...remainingTags } = parsed['dist-tags']
+  assert.deepEqual(JSON.parse(removeTag().toString()), { ...parsed, 'dist-tags': remainingTags })
+  assert.ok(!Object.hasOwn(parsed['dist-tags'], absentTag))
+  assert.equal(removeAbsentTag(), data)
 
   inputs.push({ file, bytes: data.length, versions: versionKeys.length })
   bench
@@ -70,6 +77,8 @@ for (const file of ['a.json', 'npm.json', '@primer/react.json']) {
     })
     .add(`${file}: add version`, add)
     .add(`${file}: delete latest version`, remove)
+    .add(`${file}: delete latest tag`, removeTag)
+    .add(`${file}: delete absent tag`, removeAbsentTag)
 }
 
 await bench.run()
