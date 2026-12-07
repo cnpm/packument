@@ -269,3 +269,22 @@ test.each(['{"name":"x","\\uD800":0,"description":"y"}', '{"name":"x","versions"
     expect(() => pkg.getMetaInfo()).toThrow(/Invalid surrogate/)
   },
 )
+
+test.each([
+  '{"repository":"\\uDC00","name":"x"}',
+  '{"repository":{"type":"git","url":"\\uD800"},"name":"x"}',
+  '{"name":"x","repository":"\\uDC00"}',
+])('should throw from getMetaInfo when a repository string does not decode: %s', (raw) => {
+  const pkg = new Package(Buffer.from(raw))
+  expect(pkg.name).toBe('x')
+  expect(() => pkg.getMetaInfo()).toThrow(/Expected this character to be either a ',' or a '}'/)
+})
+
+test.each(['[]', '1', '{"url":1}', 'null'])(
+  'should drop an unsupported repository in getMetaInfo: %s',
+  (repository) => {
+    const meta = new Package(Buffer.from(`{"repository":${repository},"name":"x"}`)).getMetaInfo()
+    expect(meta.name).toBe('x')
+    expect(meta.repository).toBeUndefined()
+  },
+)

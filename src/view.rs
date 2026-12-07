@@ -208,7 +208,7 @@ fn meta_info_from_index(data: &[u8], doc: &Doc) -> Option<MetaInfo> {
                 1 << 2
             }
             b"repository" => {
-                raw.repository = from_slice::<Option<RepositoryRaw>>(value).unwrap_or(None);
+                raw.repository = from_slice(value).ok()?;
                 1 << 3
             }
             b"maintainers" => {
