@@ -64,6 +64,11 @@ jobs:
         run: cargo fmt -- --check
       - name: Clippy
         run: cargo clippy
+      - name: Rust unit tests
+        run: cargo test --locked --lib
+        env:
+          # Two threads exercise the parallel scan and validation paths.
+          RAYON_NUM_THREADS: 2
       - name: Install cargo-binstall
         uses: cargo-bins/cargo-binstall@4d49f1d1ac88532b821c23d8f99c7ead3753d536 # v1.29.0
       - name: Install cargo-shear
