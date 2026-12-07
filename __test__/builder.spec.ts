@@ -380,3 +380,12 @@ test('should validate parent contents before adding or deleting properties', () 
     expect(() => new JSONBuilder(Buffer.from(raw)).deleteIn(['versions', 'first'])).toThrow()
   }
 })
+
+test('should reject a key that does not decode before the target', () => {
+  // The raw key `\uD800` is as long as `target`, and its lone surrogate fails to decode.
+  const data = Buffer.from('{"\\uD800":1,"target":2}')
+  expect(() => new JSONBuilder(data).hasIn(['target'])).toThrow(/Invalid surrogate/)
+  expect(() => new JSONBuilder(data).getIn(['target'])).toThrow(/Invalid surrogate/)
+  expect(() => new JSONBuilder(data).setIn(['target'], 3)).toThrow(/Invalid surrogate/)
+  expect(() => new JSONBuilder(data).deleteIn(['target'])).toThrow(/Invalid surrogate/)
+})

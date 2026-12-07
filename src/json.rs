@@ -424,7 +424,9 @@ fn entry_matches(data: &[u8], entry: &RawEntry, key: &str) -> Option<bool> {
 fn scan_parent(data: &[u8], parent: usize, property: &str) -> Option<(Vec<RawEntry>, Scanned)> {
     let mut scanner = ObjectScanner::new(data, parent)?;
     let mut entries = Vec::new();
-    let large = data.len() - parent > scan::PARALLEL_SCAN_BYTES;
+    // With one thread, `scan_object_par` would rescan the parent to its end
+    // without stopping at a match, so the scan continues here instead.
+    let large = data.len() - parent > scan::PARALLEL_SCAN_BYTES && rayon::current_num_threads() > 1;
     while let Some(entry) = scanner.next_entry().ok()? {
         entries.push(entry);
         if entry_matches(data, &entry, property)? {

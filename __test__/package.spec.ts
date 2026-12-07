@@ -254,3 +254,18 @@ test.each([
 ])('should still reject invalid JSON before accessing versions: %s', (raw) => {
   expect(() => new Package(Buffer.from(raw))).toThrow()
 })
+
+test('should throw from getMetaInfo when the root is a string with escapes', () => {
+  const pkg = new Package(Buffer.from(' "hello\\nworld" '))
+  expect(pkg.name).toBeNull()
+  expect(() => pkg.getMetaInfo()).toThrow(/invalid type: string/)
+})
+
+test.each(['{"name":"x","\\uD800":0,"description":"y"}', '{"name":"x","versions":{"1.0.0":{},"\\uD800":{}}}'])(
+  'should throw from getMetaInfo when a key does not decode: %s',
+  (raw) => {
+    const pkg = new Package(Buffer.from(raw))
+    expect(pkg.name).toBe('x')
+    expect(() => pkg.getMetaInfo()).toThrow(/Invalid surrogate/)
+  },
+)

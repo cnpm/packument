@@ -178,7 +178,7 @@ struct TimeField(#[serde(deserialize_with = "deserialize_time")] TimeResult);
 /// its own span. Falls back to deserializing the whole document whenever a
 /// field fails or a field repeats, so errors match the single-pass parse.
 pub(crate) fn meta_info(data: &[u8], doc: &Doc) -> Result<MetaInfo> {
-    if doc.is_object {
+    if doc.complete {
         if let Some(meta) = meta_info_from_index(data, doc) {
             return Ok(meta);
         }

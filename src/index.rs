@@ -219,8 +219,10 @@ pub(crate) fn decode_key(
     Some(Some(key.into_boxed_str()))
 }
 
-/// Compares the key of a scanned entry with `key`. `None` when a key longer
-/// than `key` has escapes that do not decode.
+/// Compares the key of a scanned entry with `key`. `None` when the key has
+/// escapes that do not decode. Every compared key must be decoded: sonic-rs
+/// skips escapes when it validates a span, so a lone surrogate in a key is
+/// only caught here, as the sonic-rs path catches it while looking up keys.
 #[inline]
 pub(crate) fn key_matches(
     data: &[u8],
@@ -228,12 +230,10 @@ pub(crate) fn key_matches(
     key_end: usize,
     key: &str,
 ) -> Option<bool> {
-    let inner = &data[key_start + 1..key_end - 1];
-    // An escape makes the raw key longer than the key it decodes to.
-    if inner.len() <= key.len() {
-        return Some(inner == key.as_bytes() && memchr::memchr(b'\\', inner).is_none());
-    }
-    Some(decode_key(data, key_start, key_end)?.is_some_and(|decoded| *decoded == *key))
+    Some(match decode_key(data, key_start, key_end)? {
+        None => &data[key_start + 1..key_end - 1] == key.as_bytes(),
+        Some(decoded) => *decoded == *key,
+    })
 }
 
 /// An object entry of a validated document.
@@ -314,8 +314,9 @@ pub(crate) enum Versions {
 pub(crate) struct Doc {
     /// The root value span, without surrounding whitespace.
     pub root: (usize, usize),
-    /// False when the root is valid JSON but not an object.
-    pub is_object: bool,
+    /// True when the root is an object and every key decoded, so `entries`
+    /// and the version entries list every entry.
+    pub complete: bool,
     /// Root entries in document order, duplicates included.
     pub entries: Vec<Entry>,
     pub versions: Versions,
@@ -336,7 +337,7 @@ impl Doc {
             .or_else(|| Self::build_slow(data).ok())
             .unwrap_or(Doc {
                 root: (0, 0),
-                is_object: false,
+                complete: false,
                 entries: Vec::new(),
                 versions: Versions::Absent,
             })
@@ -389,7 +390,7 @@ impl Doc {
         }
         Some(Doc {
             root: (root_start, root_end),
-            is_object: true,
+            complete: true,
             entries,
             versions,
         })
@@ -400,25 +401,39 @@ impl Doc {
     /// their original messages.
     fn build_slow(data: &[u8]) -> sonic_rs::Result<Doc> {
         let root: LazyValue = sonic_rs::from_slice(data)?;
-        let root_position = lazy_position(data, &root);
+        // A root string with escapes is copied out of `data`, so the span
+        // comes from `data`, where only whitespace surrounds a valid root.
+        let start = scan::skip_ws(data, 0);
+        let end = data
+            .iter()
+            .rposition(|&b| !scan::is_ws(b))
+            .map_or(start, |i| i + 1);
         let mut doc = Doc {
-            root: root_position,
-            is_object: root.is_object(),
+            root: (start, end),
+            complete: root.is_object(),
             entries: Vec::new(),
             versions: Versions::Absent,
         };
-        for (key, value) in root.into_object_iter().into_iter().flatten().flatten() {
+        // Validation skips escapes, so a key can still fail to decode here.
+        // The entries end at such a key, as lookups on the sonic-rs path do,
+        // and `complete` records it.
+        for item in root.into_object_iter().into_iter().flatten() {
+            let Ok((key, value)) = item else {
+                doc.complete = false;
+                break;
+            };
             doc.entries
                 .push(Entry::owned(&key, lazy_position(data, &value)));
             if matches!(doc.versions, Versions::Absent) && key == "versions" {
                 doc.versions = if value.is_object() {
-                    let entries = value
-                        .into_object_iter()
-                        .into_iter()
-                        .flatten()
-                        .flatten()
-                        .map(|(key, value)| Entry::owned(&key, lazy_position(data, &value)))
-                        .collect();
+                    let mut entries = Vec::new();
+                    for item in value.into_object_iter().into_iter().flatten() {
+                        let Ok((key, value)) = item else {
+                            doc.complete = false;
+                            break;
+                        };
+                        entries.push(Entry::owned(&key, lazy_position(data, &value)));
+                    }
                     Versions::Object(entries)
                 } else {
                     Versions::NotObject
