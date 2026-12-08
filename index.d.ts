@@ -2,6 +2,9 @@
 /* eslint-disable */
 /**
  * Package metadata document, sometimes informally called a "packument" or "doc.json".
+ *
+ * `Package` reads `data` in place and caches byte offsets into it, so do not
+ * modify `data` while the `Package` is in use.
  * @see <https://github.com/npm/registry/blob/main/docs/responses/package-metadata.md>
  */
 export declare class Package {

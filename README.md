@@ -14,6 +14,8 @@ It provides a way to parse package metadata from buffer and diff versions betwee
 
 Based on [sonic-rs](https://github.com/cloudwego/sonic-rs) to parse JSON efficiently.
 
+`Package` and `JSONBuilder` split the validation of large documents across a [rayon](https://github.com/rayon-rs/rayon) thread pool with one thread per CPU core. Set `RAYON_NUM_THREADS` to cap the pool size. With `RAYON_NUM_THREADS=1`, `Package` validates each document in one sonic-rs pass, which uses the least CPU time in total.
+
 ## Features
 
 - [x] Parse package metadata from buffer
@@ -60,6 +62,8 @@ console.log(latestVersion)
 const versions = pkg.versions
 console.log(versions)
 ```
+
+`Package` reads `buffer` in place and caches byte offsets into it, so do not modify `buffer` while the `Package` is in use.
 
 ### Single-Pass Metadata Extraction (`getMetaInfo`)
 
@@ -124,6 +128,8 @@ console.log(diff.removedVersions) // Versions in local but not in remote
 ### Extract Version Metadata Using Position
 
 The `addedVersions` array includes position information `(startPos, endPos)` which allows you to extract the raw JSON metadata for each version directly from the buffer without parsing the entire package:
+
+Positions are 32-bit, so `diff`, `readmePosition`, `getInPosition` and the `JSONBuilder` methods that return positions throw for documents larger than 4 GiB.
 
 ```javascript
 const diff = remotePkg.diff(localVersions)

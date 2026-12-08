@@ -254,3 +254,37 @@ test.each([
 ])('should still reject invalid JSON before accessing versions: %s', (raw) => {
   expect(() => new Package(Buffer.from(raw))).toThrow()
 })
+
+test('should throw from getMetaInfo when the root is a string with escapes', () => {
+  const pkg = new Package(Buffer.from(' "hello\\nworld" '))
+  expect(pkg.name).toBeNull()
+  expect(() => pkg.getMetaInfo()).toThrow(/invalid type: string/)
+})
+
+test.each(['{"name":"x","\\uD800":0,"description":"y"}', '{"name":"x","versions":{"1.0.0":{},"\\uD800":{}}}'])(
+  'should throw from getMetaInfo when a key does not decode: %s',
+  (raw) => {
+    const pkg = new Package(Buffer.from(raw))
+    expect(pkg.name).toBe('x')
+    expect(() => pkg.getMetaInfo()).toThrow(/Invalid surrogate/)
+  },
+)
+
+test.each([
+  '{"repository":"\\uDC00","name":"x"}',
+  '{"repository":{"type":"git","url":"\\uD800"},"name":"x"}',
+  '{"name":"x","repository":"\\uDC00"}',
+])('should throw from getMetaInfo when a repository string does not decode: %s', (raw) => {
+  const pkg = new Package(Buffer.from(raw))
+  expect(pkg.name).toBe('x')
+  expect(() => pkg.getMetaInfo()).toThrow(/Expected this character to be either a ',' or a '}'/)
+})
+
+test.each(['[]', '1', '{"url":1}', 'null'])(
+  'should drop an unsupported repository in getMetaInfo: %s',
+  (repository) => {
+    const meta = new Package(Buffer.from(`{"repository":${repository},"name":"x"}`)).getMetaInfo()
+    expect(meta.name).toBe('x')
+    expect(meta.repository).toBeUndefined()
+  },
+)

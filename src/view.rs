@@ -4,8 +4,9 @@ use napi::bindgen_prelude::*;
 use napi_derive::napi;
 use serde::de::{IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
-use sonic_rs::{from_str, JsonValueTrait};
+use sonic_rs::{from_slice, from_str, JsonValueTrait};
 
+use crate::index::{Doc, Versions};
 use crate::package::{Human, Repository};
 
 // ─── Custom deserializers ────────────────────────────────────────────
@@ -110,7 +111,7 @@ enum RepositoryRaw {
 
 // ─── Serde struct: single-pass deserialization ───────────────────────
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 struct MetaInfoRaw {
     name: Option<String>,
     description: Option<String>,
@@ -167,7 +168,78 @@ impl From<MetaInfoRaw> for MetaInfo {
     }
 }
 
+/// The `time` field on its own, deserialized like `MetaInfoRaw::time_result`.
+#[derive(Deserialize)]
+struct TimeField(#[serde(deserialize_with = "deserialize_time")] TimeResult);
+
 // ─── Public API ──────────────────────────────────────────────────────
+
+/// Builds `MetaInfo` from the document index, deserializing each field from
+/// its own span. Falls back to deserializing the whole document whenever a
+/// field fails or a field repeats, so errors match the single-pass parse.
+pub(crate) fn meta_info(data: &[u8], doc: &Doc) -> Result<MetaInfo> {
+    if doc.complete {
+        if let Some(meta) = meta_info_from_index(data, doc) {
+            return Ok(meta);
+        }
+    }
+    let root = &data[doc.root.0..doc.root.1];
+    let raw_json =
+        std::str::from_utf8(root).map_err(|e| Error::new(Status::InvalidArg, e.to_string()))?;
+    parse_meta_info(raw_json)
+}
+
+fn meta_info_from_index(data: &[u8], doc: &Doc) -> Option<MetaInfo> {
+    let mut raw = MetaInfoRaw::default();
+    let mut seen = 0u8;
+    for entry in &doc.entries {
+        let value = entry.value(data);
+        let field = match entry.key(data) {
+            b"name" => {
+                raw.name = from_slice(value).ok()?;
+                1
+            }
+            b"description" => {
+                raw.description = from_slice(value).ok()?;
+                1 << 1
+            }
+            b"readme" => {
+                raw.readme = from_slice(value).ok()?;
+                1 << 2
+            }
+            b"repository" => {
+                raw.repository = from_slice(value).ok()?;
+                1 << 3
+            }
+            b"maintainers" => {
+                raw.maintainers = from_slice(value).ok()?;
+                1 << 4
+            }
+            b"dist-tags" => {
+                raw.dist_tags = from_slice(value).ok()?;
+                1 << 5
+            }
+            b"time" => {
+                raw.time_result = from_slice::<TimeField>(value).ok()?.0;
+                1 << 6
+            }
+            b"versions" => {
+                let Versions::Object(entries) = &doc.versions else {
+                    return None;
+                };
+                raw.versions = entries.iter().map(|e| e.key_string(data)).collect();
+                1 << 7
+            }
+            _ => continue,
+        };
+        // serde rejects a repeated field; let the full parse report it.
+        if seen & field != 0 {
+            return None;
+        }
+        seen |= field;
+    }
+    Some(raw.into())
+}
 
 pub fn parse_meta_info(raw_json: &str) -> Result<MetaInfo> {
     let raw: MetaInfoRaw =
