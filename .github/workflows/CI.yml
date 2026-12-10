@@ -52,7 +52,7 @@ jobs:
           # Master builds can publish packages, so they must not restore CI caches.
           cache: ${{ github.event_name != 'push' }}
       - name: Install
-        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: stable
           components: clippy, rustfmt
@@ -115,7 +115,7 @@ jobs:
         with:
           cache: ${{ github.event_name != 'push' }}
       - name: Install
-        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: stable
           targets: ${{ matrix.settings.target }}
