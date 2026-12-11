@@ -137,7 +137,7 @@ jobs:
           version: 0.14.1
           use-cache: ${{ github.event_name != 'push' }}
       - name: Install cargo-zigbuild
-        uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         if: ${{ contains(matrix.settings.target, 'musl') }}
         env:
           GITHUB_TOKEN: ${{ github.token }}
