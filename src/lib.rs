@@ -3,6 +3,7 @@
 mod index;
 mod json;
 mod package;
+mod raw_transfer;
 mod scan;
 mod view;
 

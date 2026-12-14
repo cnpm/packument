@@ -9,6 +9,16 @@ assert.equal(pkg.name, 'a')
 assert.equal(pkg.getIn(['name']), 'a')
 assert.equal(pkg.getMetaInfo().versionKeys.length, 69)
 assert.equal(pkg.getLatestVersion().name, 'a')
+const versions = pkg.versions
+const { addedVersions, removedVersions } = pkg.diff([])
+assert.equal(Object.keys(versions).length, 69)
+assert.equal(addedVersions.length, 69)
+assert.deepEqual(removedVersions, [])
+for (const [key, [start, end]] of addedVersions) {
+  const manifest = JSON.parse(data.toString('utf8', start, end))
+  assert.equal(versions[key].version, manifest.version)
+  assert.equal(versions[key].name, manifest.name)
+}
 assert.equal(hasIn(data, ['name']), true)
 const position = getIn(data, ['name'])
 assert.equal(data.subarray(position.start, position.end).toString(), '"a"')

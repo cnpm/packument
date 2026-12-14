@@ -9,6 +9,7 @@ use sonic_rs::{from_slice, from_str, JsonValueTrait, LazyValue};
 
 use crate::index::{self, Doc, Entry, Versions};
 use crate::json;
+use crate::raw_transfer;
 use crate::view;
 
 /// Parse version manifests on the rayon pool above this many bytes.
@@ -40,49 +41,17 @@ impl<'a> Package<'a> {
         Ok(Package { data, doc })
     }
 
-    /// Find the diff versions between the local package and the remote package
-    /// source implement from cnpmcore <https://github.com/cnpm/cnpmcore/blob/master/app/core/service/PackageSyncerService.ts#L682>
-    /// return the diff versions from local to remote
-    ///
-    /// ### Parameters
-    /// - `Vec<String>`: the exists versions of the local package
-    /// ### Return
-    /// - `DiffResult`: the diff versions
-    /// - `String`: the version
-    /// - `(u32, u32)`: the version meta data position
-    /// ### Example
-    /// ```ts
-    /// const existsVersions = ['1.0.0', '1.0.1'];
-    /// const remotePkg = new Package(remoteBuffer);
-    /// const diff = remotePkg.diff(existsVersions);
-    /// console.log(diff);
-    ///
-    /// // read version meta data from buffer
-    /// const versionData = remoteBuffer.subarray(position[0], position[1]);
-    /// const version = JSON.parse(versionData);
-    /// ```
-    /// ### Output
-    /// ```ts
-    /// {
-    ///   added_versions: [
-    ///     ["1.1.0", [100992, 119796]],
-    ///     ["1.2.0", [119797, 138592]],
-    ///   ],
-    ///   removed_versions: [
-    ///     ["1.0.1", [100992, 119796]],
-    ///   ],
-    /// }
-    /// ```
-    #[napi]
-    pub fn diff(&self, exists_versions: Vec<String>) -> Result<DiffResult> {
+    /// Return a small diff directly or a batch for the JavaScript wrapper.
+    #[napi(ts_return_type = "DiffResult | [string[], Uint32Array, string[]]")]
+    pub fn diff(&self, exists_versions: Vec<String>) -> Result<raw_transfer::DiffTransfer> {
         json::check_position_range(self.data.len())?;
         let data = self.data;
         let entries: &[Entry] = match &self.doc().versions {
             Versions::Absent => {
-                return Ok(DiffResult {
+                return Ok(Either::A(DiffResult {
                     added_versions: Vec::new(),
                     removed_versions: Vec::new(),
-                })
+                }))
             }
             Versions::NotObject => &[],
             Versions::Object(entries) => entries,
@@ -112,10 +81,10 @@ impl<'a> Package<'a> {
                 added_versions.push((entry.key_string(data), entry.position()));
             }
         }
-        Ok(DiffResult {
+        Ok(raw_transfer::diff(DiffResult {
             added_versions,
             removed_versions,
-        })
+        }))
     }
 
     #[napi(getter)]
@@ -197,10 +166,13 @@ impl<'a> Package<'a> {
         false
     }
 
-    #[napi(getter)]
-    pub fn versions(&self) -> Result<HashMap<String, Version>> {
+    #[napi(
+        getter,
+        ts_return_type = "Record<string, Version> | [string[], Uint32Array]"
+    )]
+    pub fn versions(&self) -> Result<raw_transfer::VersionsTransfer> {
         let Versions::Object(entries) = &self.doc().versions else {
-            return Ok(HashMap::default());
+            return Ok(Either::A(HashMap::default()));
         };
         let data = self.data;
         let parse = |entry: &Entry| from_slice::<Version>(entry.value(data));
@@ -215,7 +187,7 @@ impl<'a> Package<'a> {
             let version = version.map_err(|e| Error::new(Status::InvalidArg, e.to_string()))?;
             out.insert(entry.key_string(data), version);
         }
-        Ok(out)
+        Ok(raw_transfer::versions(out))
     }
 
     #[napi]

@@ -9,42 +9,8 @@
  */
 export declare class Package {
   constructor(data: Uint8Array)
-  /**
-   * Find the diff versions between the local package and the remote package
-   * source implement from cnpmcore <https://github.com/cnpm/cnpmcore/blob/master/app/core/service/PackageSyncerService.ts#L682>
-   * return the diff versions from local to remote
-   *
-   * ### Parameters
-   * - `Vec<String>`: the exists versions of the local package
-   * ### Return
-   * - `DiffResult`: the diff versions
-   * - `String`: the version
-   * - `(u32, u32)`: the version meta data position
-   * ### Example
-   * ```ts
-   * const existsVersions = ['1.0.0', '1.0.1'];
-   * const remotePkg = new Package(remoteBuffer);
-   * const diff = remotePkg.diff(existsVersions);
-   * console.log(diff);
-   *
-   * // read version meta data from buffer
-   * const versionData = remoteBuffer.subarray(position[0], position[1]);
-   * const version = JSON.parse(versionData);
-   * ```
-   * ### Output
-   * ```ts
-   * {
-   *   added_versions: [
-   *     ["1.1.0", [100992, 119796]],
-   *     ["1.2.0", [119797, 138592]],
-   *   ],
-   *   removed_versions: [
-   *     ["1.0.1", [100992, 119796]],
-   *   ],
-   * }
-   * ```
-   */
-  diff(existsVersions: Array<string>): DiffResult
+  /** Return a small diff directly or a batch for the JavaScript wrapper. */
+  diff(existsVersions: Array<string>): DiffResult | [string[], Uint32Array, string[]]
   get name(): string | null
   get description(): string | null
   get readme(): string | null
@@ -54,7 +20,7 @@ export declare class Package {
   get distTags(): Record<string, string> | null
   get maintainers(): Array<Human> | null
   get isUnpublished(): boolean
-  get versions(): Record<string, Version>
+  get versions(): Record<string, Version> | [string[], Uint32Array]
   getLatestVersion(): Version | null
   /**
    * Get the position of a value at the specified path in the package metadata.

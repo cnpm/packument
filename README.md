@@ -191,123 +191,105 @@ Supported value types for `setIn`:
 
 ## Benchmark
 
-```bash
-npm run bench
+These results use a [release build](https://github.com/cnpm/packument/commit/bcff38415f6fe371fa3b0cf2ae27d4b3c33c12ca) on an Apple M4 Max (macOS arm64) with Node.js 26.15.0.
+Times are medians in milliseconds per call. The timed operations start with a buffer in memory.
+
+### Version manifests and diffs
+
+Raw transfer sends large results from Rust to JavaScript in batches.
+When reusing a `Package` for the 12,073 versions of `@primer/react`, `pkg.versions` took **81.43 ms**, down from **168.89 ms**.
+A full diff was **4.98× faster**. A diff with one new version took about the same time.
+
+Both the [original binding](https://github.com/cnpm/packument/commit/7a58a268068bc57b3dfb9e7719e58589545ead15) and the current package reuse a `Package` for these measurements.
+The `versions` getter still parses the manifests on every read.
+`pkg.diff([])` lists all versions as additions. Passing all but the last version to `pkg.diff()` leaves one addition and uses the original conversion.
+
+| Fixture              | Versions | Operation      | Original (ms) | Current (ms) | Speedup |
+| -------------------- | -------: | -------------- | ------------: | -----------: | ------: |
+| `a.json`             |       69 | `pkg.versions` |        0.2571 |       0.1062 |   2.42× |
+| `a.json`             |       69 | `pkg.diff([])` |        0.0204 |       0.0044 |   4.64× |
+| `a.json`             |       69 | One addition   |        0.0066 |       0.0066 |   1.00× |
+| `npm.json`           |      573 | `pkg.versions` |        5.8927 |       3.6431 |   1.62× |
+| `npm.json`           |      573 | `pkg.diff([])` |        0.1696 |       0.0321 |   5.28× |
+| `npm.json`           |      573 | One addition   |        0.0558 |       0.0564 |   0.99× |
+| `@primer/react.json` |   12,073 | `pkg.versions` |      168.8859 |      81.4313 |   2.07× |
+| `@primer/react.json` |   12,073 | `pkg.diff([])` |        3.6459 |       0.7323 |   4.98× |
+| `@primer/react.json` |   12,073 | One addition   |        1.4577 |       1.4510 |   1.00× |
+
+Including `new Package(data)`, a full diff on `@primer/react.json` took 6.90 ms, down from 9.82 ms (1.42×).
+See the [cold and warm results and measurement method](benchmark/transfer/raw.md#results) for all three fixtures.
+
+### Reading metadata
+
+The following tests compare the current package with the built-in JSON methods in Node.js.
+Each timed call to packument includes construction of a new `Package` or `JSONBuilder`.
+The input sizes are 117 KiB for `a.json`, 275 KiB for `swagger-spec-express.json`, 22.3 MiB for `npm.json` and 89.2 MiB for `@primer/react.json`.
+
+The last two columns use `pkg.readmePosition` to locate the field. Parsing the slice returns a string.
+Taking only the buffer slice keeps the JSON quotes and escapes. The size column gives the UTF-8 size of the decoded string.
+
+| Fixture                     | Readme size | `JSON.parse` (ms) | `pkg.readme` (ms) | Parse slice (ms) | Buffer slice (ms) |
+| --------------------------- | ----------: | ----------------: | ----------------: | ---------------: | ----------------: |
+| `a.json`                    |    16.8 KiB |             0.220 |             0.086 |            0.097 |             0.076 |
+| `swagger-spec-express.json` |      64 KiB |             0.291 |             0.144 |            0.174 |             0.126 |
+| `npm.json`                  |       Empty |            55.158 |             1.682 |            1.705 |             1.694 |
+| `@primer/react.json`        |       Empty |           142.573 |             5.960 |            6.070 |             6.156 |
+
+For package synchronization, all three methods read the same top-level fields and version keys.
+The second approach combines individual getters with `pkg.diff([])` for the keys. `getMetaInfo()` reads the fields and keys in one pass.
+
+| Fixture              | `JSON.parse` (ms) | Getters and `diff([])` (ms) | `getMetaInfo()` (ms) |
+| -------------------- | ----------------: | --------------------------: | -------------------: |
+| `a.json`             |             0.223 |                       0.118 |                0.117 |
+| `npm.json`           |            55.272 |                       1.955 |                1.974 |
+| `@primer/react.json` |           143.274 |                      13.815 |               15.112 |
+
+### Adding a version
+
+Both paths produce an updated buffer. The built-in path parses the document, adds a manifest and serializes the result.
+`JSONBuilder` inserts the manifest with `setIn()` and returns the buffer with `build()`.
+
+| Fixture              | `JSON.parse` and `JSON.stringify` (ms) | `JSONBuilder` (ms) |
+| -------------------- | -------------------------------------: | -----------------: |
+| `npm.json`           |                                107.663 |              2.209 |
+| `@primer/react.json` |                                245.891 |              7.752 |
+
+### Peak memory
+
+GNU time measures peak resident memory for the entire process, including the input buffer.
+Each value is the mean of five processes. Each process repeats the operation five times.
+
+| Operation                          | Fixture              | Built-in JSON (MiB) | packument (MiB) |
+| ---------------------------------- | -------------------- | ------------------: | --------------: |
+| Read `description`                 | `npm.json`           |               358.6 |            97.2 |
+| Read `description`                 | `@primer/react.json` |               548.7 |           170.9 |
+| Read metadata with `getMetaInfo()` | `npm.json`           |               358.6 |            99.3 |
+| Read metadata with `getMetaInfo()` | `@primer/react.json` |               548.4 |           202.8 |
+| Add a version                      | `npm.json`           |               448.7 |           189.4 |
+| Add a version                      | `@primer/react.json` |               828.8 |           529.5 |
+
+### Reproduce the results
+
+Run the following commands from the repository root. The [transfer benchmark](benchmark/transfer/raw.md#run-the-benchmark) needs a separate build of the original addon.
+Install GNU time for the memory measurements.
+
+```sh
+yarn build
+yarn bench:raw-transfer --baseline /absolute/path/baseline.node
+node benchmark/bench.ts
+node benchmark/bench_real_case.ts
+node benchmark/bench_memory.ts
 ```
 
-To measure version lookups, diffs, and mutations separately, run `vp run build && vp run bench:hot`.
-The benchmark includes construction in cold cases and reuses a `Package` in warm cases.
-It verifies results before timing and can save measurements as JSON:
+Run `yarn bench` for the full suite of lookup, mutation, synchronization, memory and garbage collection benchmarks.
+Run `yarn bench:hot` to measure individual lookups, diffs and mutations. To compare builds, save the results as JSON.
 
-```bash
+```sh
 node benchmark/bench_hot_paths.ts current.json
 NAPI_RS_NATIVE_LIBRARY_PATH=/absolute/path/baseline.node node benchmark/bench_hot_paths.ts baseline.json
 ```
 
-### Node.js v24.11.1 Result
-
-```bash
-┌─────────┬──────────────────────────────────────────────────────────────────────┬─────────────────────┬───────────────────────┬────────────────────────┬────────────────────────┬─────────┐
-│ (index) │ Task name                                                            │ Latency avg (ns)    │ Latency med (ns)      │ Throughput avg (ops/s) │ Throughput med (ops/s) │ Samples │
-├─────────┼──────────────────────────────────────────────────────────────────────┼─────────────────────┼───────────────────────┼────────────────────────┼────────────────────────┼─────────┤
-│ 0       │ 'JSONParse small data readme string (117KB)'                         │ '266169 ± 1.79%'    │ '256167 ± 6458.0'     │ '3880 ± 0.22%'         │ '3904 ± 98'            │ 3758    │
-│ 1       │ 'sonic-rs small data readme string (117KB)'                          │ '96116 ± 0.18%'     │ '93959 ± 3334.0'      │ '10449 ± 0.11%'        │ '10643 ± 392'          │ 10405   │
-│ 2       │ 'sonic-rs small data readme string with position (117KB)'            │ '104260 ± 0.18%'    │ '101875 ± 3541.0'     │ '9636 ± 0.12%'         │ '9816 ± 349'           │ 9592    │
-│ 3       │ 'sonic-rs small data readme JSON buffer with position (117KB)'       │ '80798 ± 0.10%'     │ '78125 ± 1250.0'      │ '12415 ± 0.09%'        │ '12800 ± 202'          │ 12377   │
-│ 4       │ 'JSONParse large data readme string (22MB)'                          │ '61213649 ± 0.46%'  │ '60913854 ± 457520'   │ '16 ± 0.46%'           │ '16 ± 0'               │ 64      │
-│ 5       │ 'sonic-rs large data readme string (22MB)'                           │ '14408984 ± 0.77%'  │ '14446271 ± 314188'   │ '69 ± 0.77%'           │ '69 ± 2'               │ 70      │
-│ 6       │ 'sonic-rs large data readme string with position (22MB)'             │ '14422542 ± 0.82%'  │ '14286833 ± 445437'   │ '69 ± 0.81%'           │ '70 ± 2'               │ 70      │
-│ 7       │ 'sonic-rs large data readme JSON buffer with position (22MB)'        │ '14601161 ± 0.90%'  │ '14690709 ± 292041'   │ '69 ± 0.90%'           │ '68 ± 1'               │ 69      │
-│ 8       │ 'JSONParse super large data readme string (89M)'                     │ '156435868 ± 1.25%' │ '152015667 ± 2226000' │ '6 ± 1.21%'            │ '7 ± 0'                │ 64      │
-│ 9       │ 'sonic-rs super large data readme string (89M)'                      │ '52196231 ± 0.78%'  │ '51696729 ± 991125'   │ '19 ± 0.77%'           │ '19 ± 0'               │ 64      │
-│ 10      │ 'sonic-rs super large data readme string with position (89M)'        │ '52017035 ± 0.87%'  │ '51689855 ± 1427041'  │ '19 ± 0.86%'           │ '19 ± 1'               │ 64      │
-│ 11      │ 'sonic-rs super large data readme JSON buffer with position (89M)'   │ '52177505 ± 0.85%'  │ '51624876 ± 1226542'  │ '19 ± 0.83%'           │ '19 ± 0'               │ 64      │
-│ 12      │ 'JSONParse big readme string (229KB, 64KB readme)'                   │ '335244 ± 1.66%'    │ '323958 ± 6624.0'     │ '3071 ± 0.26%'         │ '3087 ± 63'            │ 2983    │
-│ 13      │ 'sonic-rs big readme string (229KB, 64KB readme)'                    │ '146211 ± 0.21%'    │ '147375 ± 4500.0'     │ '6867 ± 0.13%'         │ '6785 ± 209'           │ 6840    │
-│ 14      │ 'sonic-rs big readme string with position (229KB, 64KB readme)'      │ '173274 ± 0.19%'    │ '173729 ± 5771.0'     │ '5791 ± 0.14%'         │ '5756 ± 192'           │ 5772    │
-│ 15      │ 'sonic-rs big readme JSON buffer with position (229KB, 64KB readme)' │ '126633 ± 0.13%'    │ '127208 ± 5292.0'     │ '7922 ± 0.12%'         │ '7861 ± 331'           │ 7897    │
-└─────────┴──────────────────────────────────────────────────────────────────────┴─────────────────────┴───────────────────────┴────────────────────────┴────────────────────────┴─────────┘
-
-Memory Usage:
-  JSONParse description (22M): 478.1 MB (min: 477.9 MB, max: 478.5 MB)
-  JSONParse description (89M): 792.1 MB (min: 791.5 MB, max: 792.9 MB)
-  SonicJSONParse description (22M): 91.4 MB (min: 91.2 MB, max: 91.6 MB)
-  SonicJSONParse description (89M): 158.5 MB (min: 158.3 MB, max: 158.6 MB)
-```
-
-### Node.js v22.21.1 Result
-
-```bash
-┌─────────┬──────────────────────────────────────────────────────────────────────┬─────────────────────┬────────────────────────┬────────────────────────┬────────────────────────┬─────────┐
-│ (index) │ Task name                                                            │ Latency avg (ns)    │ Latency med (ns)       │ Throughput avg (ops/s) │ Throughput med (ops/s) │ Samples │
-├─────────┼──────────────────────────────────────────────────────────────────────┼─────────────────────┼────────────────────────┼────────────────────────┼────────────────────────┼─────────┤
-│ 0       │ 'JSONParse small data readme string (117KB)'                         │ '259742 ± 0.52%'    │ '247230 ± 8917.0'      │ '3913 ± 0.34%'         │ '4045 ± 149'           │ 3850    │
-│ 1       │ 'sonic-rs small data readme string (117KB)'                          │ '98949 ± 0.29%'     │ '98417 ± 4999.0'       │ '10189 ± 0.14%'        │ '10161 ± 515'          │ 10107   │
-│ 2       │ 'sonic-rs small data readme string with position (117KB)'            │ '107065 ± 0.22%'    │ '105917 ± 5249.0'      │ '9404 ± 0.14%'         │ '9441 ± 456'           │ 9341    │
-│ 3       │ 'sonic-rs small data readme JSON buffer with position (117KB)'       │ '86159 ± 0.49%'     │ '87666 ± 1084.0'       │ '11706 ± 0.12%'        │ '11407 ± 143'          │ 11607   │
-│ 4       │ 'JSONParse large data readme string (22MB)'                          │ '76834607 ± 5.25%'  │ '66358500 ± 2121250'   │ '14 ± 4.62%'           │ '15 ± 0'               │ 64      │
-│ 5       │ 'sonic-rs large data readme string (22MB)'                           │ '14920809 ± 0.71%'  │ '14854833 ± 258396'    │ '67 ± 0.69%'           │ '67 ± 1'               │ 68      │
-│ 6       │ 'sonic-rs large data readme string with position (22MB)'             │ '15473730 ± 0.91%'  │ '15392875 ± 346958'    │ '65 ± 0.83%'           │ '65 ± 1'               │ 65      │
-│ 7       │ 'sonic-rs large data readme JSON buffer with position (22MB)'        │ '15280011 ± 0.88%'  │ '15226563 ± 385272'    │ '66 ± 0.88%'           │ '66 ± 2'               │ 66      │
-│ 8       │ 'JSONParse super large data readme string (89M)'                     │ '166472681 ± 2.56%' │ '159452958 ± 12719146' │ '6 ± 2.52%'            │ '6 ± 1'                │ 64      │
-│ 9       │ 'sonic-rs super large data readme string (89M)'                      │ '55477295 ± 0.58%'  │ '55223313 ± 914063'    │ '18 ± 0.57%'           │ '18 ± 0'               │ 64      │
-│ 10      │ 'sonic-rs super large data readme string with position (89M)'        │ '54809802 ± 0.53%'  │ '54409938 ± 633917'    │ '18 ± 0.52%'           │ '18 ± 0'               │ 64      │
-│ 11      │ 'sonic-rs super large data readme JSON buffer with position (89M)'   │ '54798735 ± 0.65%'  │ '54398208 ± 554979'    │ '18 ± 0.61%'           │ '18 ± 0'               │ 64      │
-│ 12      │ 'JSONParse big readme string (229KB, 64KB readme)'                   │ '332583 ± 1.01%'    │ '318792 ± 6709.0'      │ '3091 ± 0.36%'         │ '3137 ± 67'            │ 3007    │
-│ 13      │ 'sonic-rs big readme string (229KB, 64KB readme)'                    │ '154914 ± 0.66%'    │ '152417 ± 2875.0'      │ '6549 ± 0.20%'         │ '6561 ± 123'           │ 6456    │
-│ 14      │ 'sonic-rs big readme string with position (229KB, 64KB readme)'      │ '185652 ± 0.74%'    │ '180625 ± 5834.0'      │ '5499 ± 0.27%'         │ '5536 ± 179'           │ 5387    │
-│ 15      │ 'sonic-rs big readme JSON buffer with position (229KB, 64KB readme)' │ '134273 ± 0.60%'    │ '133083 ± 1666.0'      │ '7521 ± 0.16%'         │ '7514 ± 93'            │ 7448    │
-│ 16      │ 'JSONParse large data add version (22MB)'                            │ '141596438 ± 3.18%' │ '130096250 ± 3036583'  │ '7 ± 2.94%'            │ '8 ± 0'                │ 64      │
-│ 17      │ 'sonic-rs large data add version (22MB)'                             │ '47422600 ± 0.46%'  │ '47358021 ± 578896'    │ '21 ± 0.46%'           │ '21 ± 0'               │ 64      │
-│ 18      │ 'JSONParse super large data add version (89M)'                       │ '395517850 ± 0.63%' │ '393929666 ± 6207959'  │ '3 ± 0.61%'            │ '3 ± 0'                │ 64      │
-│ 19      │ 'sonic-rs super large data add version (89M)'                        │ '170208911 ± 0.46%' │ '170423042 ± 2301708'  │ '6 ± 0.46%'            │ '6 ± 0'                │ 64      │
-└─────────┴──────────────────────────────────────────────────────────────────────┴─────────────────────┴────────────────────────┴────────────────────────┴────────────────────────┴─────────┘
-
-Memory Usage:
-  JSONParse description (22M): 343.4 MB (min: 343.2 MB, max: 343.8 MB)
-  JSONParse description (89M): 577.1 MB (min: 576.5 MB, max: 577.7 MB)
-  SonicJSONParse description (22M): 81.3 MB (min: 81.1 MB, max: 81.8 MB)
-  SonicJSONParse description (89M): 148.8 MB (min: 148.5 MB, max: 149.2 MB)
-
-Memory Usage:
-  JSONParse add version (22M): 463.9 MB (min: 462.3 MB, max: 466.6 MB)
-  JSONParse add version (89M): 726.5 MB (min: 723.6 MB, max: 730.4 MB)
-  SonicJSONParse add version (22M): 133.1 MB (min: 128.5 MB, max: 151.0 MB)
-  SonicJSONParse add version (89M): 417.8 MB (min: 417.8 MB, max: 417.9 MB)
-```
-
-### Node.js 20.19.5 Result
-
-```bash
-$ npx tsx benchmark/bench.ts
-
-┌─────────┬──────────────────────────────────────────────────────────────────────┬─────────────────────┬────────────────────────┬────────────────────────┬────────────────────────┬─────────┐
-│ (index) │ Task name                                                            │ Latency avg (ns)    │ Latency med (ns)       │ Throughput avg (ops/s) │ Throughput med (ops/s) │ Samples │
-├─────────┼──────────────────────────────────────────────────────────────────────┼─────────────────────┼────────────────────────┼────────────────────────┼────────────────────────┼─────────┤
-│ 0       │ 'JSONParse small data readme string (117KB)'                         │ '282642 ± 0.87%'    │ '272875 ± 8667.0'      │ '3626 ± 0.33%'         │ '3665 ± 115'           │ 3539    │
-│ 1       │ 'sonic-rs small data readme string (117KB)'                          │ '97086 ± 0.17%'     │ '96416 ± 5042.0'       │ '10353 ± 0.12%'        │ '10372 ± 537'          │ 10301   │
-│ 2       │ 'sonic-rs small data readme string with position (117KB)'            │ '106532 ± 0.49%'    │ '105209 ± 5584.0'      │ '9486 ± 0.15%'         │ '9505 ± 509'           │ 9387    │
-│ 3       │ 'sonic-rs small data readme JSON buffer with position (117KB)'       │ '81501 ± 0.11%'     │ '79625 ± 2708.0'       │ '12312 ± 0.10%'        │ '12559 ± 442'          │ 12270   │
-│ 4       │ 'JSONParse large data readme string (22MB)'                          │ '81700227 ± 3.67%'  │ '74035333 ± 1724355'   │ '12 ± 3.35%'           │ '14 ± 0'               │ 64      │
-│ 5       │ 'sonic-rs large data readme string (22MB)'                           │ '14406041 ± 0.58%'  │ '14339813 ± 245083'    │ '69 ± 0.57%'           │ '70 ± 1'               │ 70      │
-│ 6       │ 'sonic-rs large data readme string with position (22MB)'             │ '14373543 ± 0.47%'  │ '14350042 ± 98937'     │ '70 ± 0.46%'           │ '70 ± 0'               │ 70      │
-│ 7       │ 'sonic-rs large data readme JSON buffer with position (22MB)'        │ '14372198 ± 0.52%'  │ '14351229 ± 96354'     │ '70 ± 0.52%'           │ '70 ± 0'               │ 70      │
-│ 8       │ 'JSONParse super large data readme string (89M)'                     │ '192673340 ± 1.78%' │ '201564354 ± 19275396' │ '5 ± 1.75%'            │ '5 ± 1'                │ 64      │
-│ 9       │ 'sonic-rs super large data readme string (89M)'                      │ '51303309 ± 0.60%'  │ '51097167 ± 809375'    │ '20 ± 0.59%'           │ '20 ± 0'               │ 64      │
-│ 10      │ 'sonic-rs super large data readme string with position (89M)'        │ '51120106 ± 0.44%'  │ '50995396 ± 506500'    │ '20 ± 0.43%'           │ '20 ± 0'               │ 64      │
-│ 11      │ 'sonic-rs super large data readme JSON buffer with position (89M)'   │ '51319434 ± 0.44%'  │ '51296937 ± 428146'    │ '19 ± 0.43%'           │ '19 ± 0'               │ 64      │
-│ 12      │ 'JSONParse big readme string (229KB, 64KB readme)'                   │ '339916 ± 0.59%'    │ '331250 ± 6375.0'      │ '2985 ± 0.33%'         │ '3019 ± 58'            │ 2942    │
-│ 13      │ 'sonic-rs big readme string (229KB, 64KB readme)'                    │ '145951 ± 0.21%'    │ '147000 ± 4167.0'      │ '6881 ± 0.14%'         │ '6803 ± 193'           │ 6852    │
-│ 14      │ 'sonic-rs big readme string with position (229KB, 64KB readme)'      │ '171549 ± 0.22%'    │ '170541 ± 7417.0'      │ '5858 ± 0.16%'         │ '5864 ± 248'           │ 5830    │
-│ 15      │ 'sonic-rs big readme JSON buffer with position (229KB, 64KB readme)' │ '125563 ± 0.19%'    │ '125875 ± 5500.0'      │ '7994 ± 0.12%'         │ '7944 ± 345'           │ 7965    │
-└─────────┴──────────────────────────────────────────────────────────────────────┴─────────────────────┴────────────────────────┴────────────────────────┴────────────────────────┴─────────┘
-
-Memory Usage:
-  JSONParse description (22M): 406.0 MB (min: 392.1 MB, max: 498.3 MB)
-  JSONParse description (89M): 659.6 MB (min: 594.5 MB, max: 987.7 MB)
-  SonicJSONParse description (22M): 179.7 MB (min: 177.0 MB, max: 181.3 MB)
-  SonicJSONParse description (89M): 179.3 MB (min: 175.2 MB, max: 181.8 MB)
-```
+[Earlier results for Node.js 20, 22 and 24](https://github.com/cnpm/packument/blob/7a58a268068bc57b3dfb9e7719e58589545ead15/README.md#benchmark) are available for reference.
 
 ## Ability
 
@@ -344,8 +326,8 @@ In this package, we choose a better way to solve this problem. We release differ
 ## Develop requirements
 
 - Install stable Rust.
-- Use Node.js 24.22.0 from `.node-version` for development. The Vite+ toolchain requires Node.js `^22.18.0 || ^24.11.0 || >=26.0.0`.
-- Use Yarn 4.18.1, as declared in `packageManager`.
+- Use the Node.js version in [`.node-version`](.node-version) for development. The Vite+ toolchain requires Node.js `^22.18.0 || ^24.11.0 || >=26.0.0`.
+- Use the Yarn version specified by `packageManager` in [`package.json`](package.json).
 - Install GNU time (`brew install gnu-time` on macOS) to run the memory benchmarks.
 
 Builds use `scripts/tsrs.js` to compile TypeScript before building the Rust bindings. The script uses native `tsrs` where available and WebAssembly on other platforms, including Windows.

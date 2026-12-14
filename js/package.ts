@@ -1,4 +1,5 @@
-import { Package as NativePackage } from '../index.js'
+import { type DiffResult, Package as NativePackage, type Version } from '../index.js'
+import { decodeDiff, decodeVersions } from './raw-transfer.js'
 
 export * from '../index.js'
 
@@ -8,6 +9,18 @@ export class Package extends NativePackage {
   constructor(data: Buffer) {
     super(data)
     this.#data = data
+  }
+
+  override get versions(): Record<string, Version> {
+    return decodeVersions(super.versions)
+  }
+
+  /**
+   * Compare local versions with the package. Each added version includes
+   * the start and end byte offsets of its manifest in the input buffer.
+   */
+  override diff(existsVersions: string[]): DiffResult {
+    return decodeDiff(super.diff(existsVersions))
   }
 
   getIn<T = unknown>(paths: string[]): T | undefined {
@@ -27,3 +40,9 @@ export class Package extends NativePackage {
     return this.#data.subarray(position[0], position[1])
   }
 }
+
+// Keep the inherited Node-API properties visible to for...in.
+Object.defineProperties(Package.prototype, {
+  versions: { enumerable: true },
+  diff: { enumerable: true },
+})
