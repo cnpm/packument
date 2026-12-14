@@ -1,7 +1,4 @@
-import type { Attestation, DiffResult, Dist, Human, Signature, Version } from '../index.js'
-
-export type RawVersions = [chunks: string[], words: Uint32Array]
-export type RawDiff = [chunks: string[], words: Uint32Array, removedVersions: string[]]
+import type { Attestation, DiffResult, Dist, Human, Package, Signature, Version } from '../index.js'
 
 // Rust packs whole strings into each chunk. A length counts UTF-16 code units,
 // so a non-ASCII string never changes the position of the next value.
@@ -20,7 +17,9 @@ function stringReader(chunks: string[]) {
   }
 }
 
-export function decodeDiff([chunks, words, removedVersions]: RawDiff): DiffResult {
+export function decodeDiff(result: ReturnType<Package['diff']>): DiffResult {
+  if (!Array.isArray(result)) return result
+  const [chunks, words, removedVersions] = result
   const read = stringReader(chunks)
   const addedVersions: DiffResult['addedVersions'] = []
   for (let i = 0; i < words.length; i += 3) {
@@ -29,7 +28,9 @@ export function decodeDiff([chunks, words, removedVersions]: RawDiff): DiffResul
   return { addedVersions, removedVersions }
 }
 
-export function decodeVersions([chunks, words]: RawVersions): Record<string, Version> {
+export function decodeVersions(result: Package['versions']): Record<string, Version> {
+  if (!Array.isArray(result)) return result
+  const [chunks, words] = result
   const read = stringReader(chunks)
   let index = 0
   function string() {

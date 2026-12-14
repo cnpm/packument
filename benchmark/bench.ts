@@ -4,8 +4,7 @@ import path from 'node:path'
 import { withCodSpeed } from '@codspeed/tinybench-plugin'
 import { Bench } from 'tinybench'
 
-import { Package } from '../index.js'
-import { JSONBuilder } from '../js/builder.js'
+import { JSONBuilder, Package } from '../js/index.js'
 
 const fixtures = path.join(import.meta.dirname, '../__test__/fixtures')
 const smallData = fs.readFileSync(path.join(fixtures, 'a.json'))

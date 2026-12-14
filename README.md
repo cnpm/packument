@@ -204,7 +204,7 @@ node benchmark/bench_hot_paths.ts current.json
 NAPI_RS_NATIVE_LIBRARY_PATH=/absolute/path/baseline.node node benchmark/bench_hot_paths.ts baseline.json
 ```
 
-Run `vp run build && vp run bench:raw-transfer` to compare the public wrapper with the original Node-API conversion for `pkg.versions` and `pkg.diff()`.
+To compare `pkg.versions` and `pkg.diff()` with an earlier build, run `yarn bench:raw-transfer --baseline /absolute/path/baseline.node` after `yarn build`.
 See the [transfer format and benchmark results](benchmark/transfer/raw.md).
 
 ### Node.js v24.11.1 Result

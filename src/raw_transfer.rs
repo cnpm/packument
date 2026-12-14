@@ -1,5 +1,4 @@
-//! Private wire format shared with js/raw-transfer.ts. Change both method
-//! names if the layout changes so mixed addon and wrapper versions fall back.
+//! Private wire format shared with js/raw-transfer.ts.
 use crate::{Attestation, DiffResult, Dist, Human, Provenance, Signature, Version};
 use napi::bindgen_prelude::*;
 use std::collections::HashMap;
