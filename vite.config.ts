@@ -2,7 +2,7 @@ import { defineConfig } from 'vite-plus'
 
 export default defineConfig({
   pack: {
-    entry: ['js/index.ts', 'js/package.ts', 'js/builder.ts'],
+    entry: ['js/index.ts', 'js/package.ts', 'js/builder.ts', 'js/raw-transfer.ts'],
     outDir: 'js',
     // Sources and emitted files share this directory; only remove build output.
     clean: ['js/*.js', 'js/*.d.ts'],

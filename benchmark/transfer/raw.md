@@ -1,118 +1,75 @@
 # Raw transfer for `Package.versions` and `Package.diff()`
 
-## Reading `pkg.versions`
+The JavaScript wrapper uses the same Rust parser and version index as the original binding.
+For large results, Rust sends string chunks and a `Uint32Array` through Node-API.
+JavaScript builds fresh objects and arrays from that data. Neither side needs a private V8 layout.
 
-The original getter and the raw path both call Rust's `Package::versions`.
-They parse the same fields and return a fresh object keyed by version name.
-The raw path encodes the Rust result in a single string and a `Uint32Array`.
-The decoder reads the fields in the same order as the encoder.
+## Transfer format
 
-- A bit mask identifies the fields present in each record. Missing fields take no space in the payload.
-- Each array or map starts with its length. Maps also include their dynamic keys.
-- A string ends at the next UTF-16 offset. Counts and booleans use one word each.
+[The encoder](../../src/raw_transfer.rs) and [the decoder](../../js/raw-transfer.ts) process values in the same order.
 
-JavaScript rebuilds the version records, including nested maintainers, distribution data and scripts.
-The combined text must fit in one JavaScript string. Keeping a substring can retain that string.
-This experiment uses Node-API and needs no V8 layout information.
+- Each string has a length in UTF-16 code units for `String.slice()`. Each chunk holds whole strings up to a total of 64 KiB of UTF-8.
+  This limits how much text a retained substring can keep alive.
+- Each version or nested object starts with a bit mask. Bit zero identifies the first field in the encoder.
+  The decoder reads only the fields present in the mask. It preserves empty strings, zero, `false` and empty collections.
+- Maps and arrays start with an element count. Maps include a string key for each value.
+- Each added version in a diff uses three words. They give the name length and the start and end **byte offsets** in the original buffer.
+  The decoder builds `[version, [start, end]]` tuples. Rust returns `removedVersions` unchanged.
 
-## Reading `pkg.diff()`
+The wrapper uses the original conversion for fewer than eight versions or fewer than eight additions.
+This avoids the cost of a transfer buffer for small results, including most incremental diffs.
+The same conversion handles individual strings over 64 KiB and version or script maps with a `__proto__` key.
+Rust reuses the parsed result in each case. Older native addons continue to work through the original methods.
 
-For each added version, the default binding creates two JavaScript arrays through Node-API.
-A full diff can return thousands of versions. This benchmark measures the cost of transferring
-the additions in bulk and building the arrays in JavaScript.
-
-Both paths call the same Rust `Package::diff`. The raw path joins the version names into one
-string and sends a `Uint32Array` with three values per addition. The first value marks the end
-of the name in UTF-16 code units for `String.slice()`. The next two values mark the start and
-end of the manifest in bytes in the original buffer. JavaScript reconstructs each
-`[version, [start, end]]` tuple. Both paths return `removedVersions` unchanged.
+If you change the format, update both sides and change the version suffix of the affected native method.
+This keeps a wrapper from decoding a different format after a partial upgrade.
 
 ## Run the benchmark
 
-Run the following command from the repository root. It builds a separate addon and checks
-that both paths return the same results before timing them. The published addon stays unchanged.
-
 ```sh
+yarn build
 yarn bench:raw-transfer
-node --expose-gc benchmark/transfer/raw.mjs --versions
 ```
 
-To check the results without timing them, run this command.
+Use `--versions` or `--diff` to select one operation.
+Use `yarn bench:raw-transfer --check` to compare the results without timing them.
+The checks cover all 4,096 combinations of the 12 optional version fields, mutations, invalid inputs and Unicode after garbage collection.
+The benchmark also checks that the addon uses raw transfer for the full results on each fixture.
 
-```sh
-node --expose-gc benchmark/transfer/raw.mjs --check
-```
+## Results
 
-The default command runs both operations. Use `--versions` or `--diff` to select one.
-Cold measurements include `new Package(data)`. Warm measurements reuse the index.
-Every read of `pkg.versions` still parses the manifests and constructs the full result.
+For the 12,073 versions in `@primer/react.json`, the wrapper takes 85.92 ms per warm read of `pkg.versions`, down from 175.14 ms.
+A warm full diff takes 0.75 ms, down from 3.78 ms. Adding one version takes about the same time with either conversion.
 
-## `pkg.versions` results
+Cold calls include `new Package(data)`. Warm calls reuse a package.
+Each getter call still parses the manifests and creates the entire result.
+A full diff starts with no local versions. An incremental diff adds one version.
 
-The largest fixture has 12,073 versions. With a reused package, raw transfer took
-87.43 ms and direct transfer took 95.43 ms. The original binding took 180.61 ms.
-Direct transfer took 4.3% to 9.6% longer than raw transfer across the three warm
-runs on this fixture. On `npm.json`, direct transfer was faster in all three runs.
-Neither path won on every workload.
+| Fixture            | Operation        | Package | Node-API (ms) | Wrapper (ms) | Speedup |
+| ------------------ | ---------------- | ------- | ------------: | -----------: | ------: |
+| a.json             | full diff        | cold    |        0.0993 |       0.0827 |   1.20× |
+| a.json             | full diff        | warm    |        0.0209 |       0.0044 |   4.75× |
+| a.json             | incremental diff | cold    |        0.0849 |       0.0854 |   0.99× |
+| a.json             | incremental diff | warm    |        0.0066 |       0.0066 |   1.00× |
+| a.json             | versions         | cold    |        0.3368 |       0.1854 |   1.82× |
+| a.json             | versions         | warm    |        0.2610 |       0.1080 |   2.42× |
+| npm.json           | full diff        | cold    |        2.0231 |       1.8654 |   1.08× |
+| npm.json           | full diff        | warm    |        0.1739 |       0.0331 |   5.25× |
+| npm.json           | incremental diff | cold    |        1.8976 |       1.9346 |   0.98× |
+| npm.json           | incremental diff | warm    |        0.0558 |       0.0562 |   0.99× |
+| npm.json           | versions         | cold    |        7.7809 |       5.6843 |   1.37× |
+| npm.json           | versions         | warm    |        5.9526 |       3.7094 |   1.60× |
+| @primer/react.json | full diff        | cold    |       10.3797 |       7.4273 |   1.40× |
+| @primer/react.json | full diff        | warm    |        3.7812 |       0.7458 |   5.07× |
+| @primer/react.json | incremental diff | cold    |        7.7958 |       7.8450 |   0.99× |
+| @primer/react.json | incremental diff | warm    |        1.4757 |       1.4790 |   1.00× |
+| @primer/react.json | versions         | cold    |      178.8144 |      90.3492 |   1.98× |
+| @primer/react.json | versions         | warm    |      175.1382 |      85.9171 |   2.04× |
 
-The table shows milliseconds per getter call on an Apple M4 Max with Node.js
-26.15.0. The last column shows the change in time from raw to direct transfer.
-A negative value means direct transfer took less time.
+These measurements use Node.js 26.15.0 on an Apple M4 Max.
+Each cell shows the median of three separate processes. Each process alternates the two paths and discards two warmup rounds.
+It reports the median of eight batches per path. Each batch runs for at least 40 ms.
+Speedup divides the original time by the wrapper time. The measurements exclude file reads.
 
-| Fixture            | Package | Node-API |     Raw | Public V8 |   Direct | Direct vs raw |
-| ------------------ | ------- | -------: | ------: | --------: | -------: | ------------: |
-| a.json             | cold    |   0.3561 |  0.1956 |    0.2876 |   0.1971 |         +0.8% |
-| a.json             | warm    |   0.2717 |  0.1120 |    0.2052 |   0.1135 |         +1.3% |
-| npm.json           | cold    |   8.9953 |  6.5412 |    7.1395 |   6.0635 |         -7.3% |
-| npm.json           | warm    |   6.6206 |  4.2300 |    5.2654 |   4.0292 |         -4.7% |
-| @primer/react.json | cold    | 186.0997 | 99.1405 |  153.5009 | 102.2689 |         +3.2% |
-| @primer/react.json | warm    | 180.6132 | 87.4337 |  138.9070 |  95.4269 |         +9.1% |
-
-Each of three fresh processes ran all four paths together. The benchmark rotated
-the order and discarded two warmup rounds. Each cell shows the median of the
-three process medians. Each process measured eight batches of at least 40 ms
-per path. The cold results for `@primer/react.json` changed order between runs.
-The timings include all parsing and result construction for the getter. They
-exclude reading the fixture from disk and processing the returned object.
-
-To repeat the comparison, check out [#184](https://github.com/cnpm/packument/pull/184)
-in a sibling directory named `raw-transfer`. Run this command from the root of
-[#185](https://github.com/cnpm/packument/pull/185) on the supported macOS arm64 build.
-
-```sh
-node --expose-gc benchmark/transfer/direct.mjs --versions --raw ../raw-transfer/benchmark/transfer/raw.mjs
-```
-
-Use `--check` to skip timing and check all 4,096 combinations of the 12 optional
-version fields. The checks also cover nested values, mutations, field omission,
-invalid inputs and Unicode after garbage collection.
-
-For `@primer/react.json`, the raw payload contains 17,137,686 UTF-16 code units
-and 1,020,419 unsigned 32-bit words. The decoder creates the nested objects
-in JavaScript. No field uses a private V8 layout.
-
-## Earlier `diff()` measurements
-
-A full diff starts with an empty list of local versions. An incremental diff adds one version.
-
-The table shows milliseconds per call on an Apple M4 Max with Node.js 26.15.0.
-Each value is the median of nine batches from one run. Each batch takes at least 40 ms.
-The benchmark rotates the order of the implementations and discards two warmup rounds.
-
-| Fixture            | Diff        | Package |    napi |    raw | napi / raw |
-| ------------------ | ----------- | ------- | ------: | -----: | ---------: |
-| a.json             | full        | cold    |  0.0989 | 0.0812 |      1.22× |
-| a.json             | full        | warm    |  0.0215 | 0.0041 |      5.24× |
-| a.json             | incremental | cold    |  0.0856 | 0.0870 |      0.98× |
-| a.json             | incremental | warm    |  0.0067 | 0.0069 |      0.97× |
-| npm.json           | full        | cold    |  2.8122 | 2.9955 |      0.94× |
-| npm.json           | full        | warm    |  0.1868 | 0.0321 |      5.82× |
-| npm.json           | incremental | cold    |  2.5902 | 2.4243 |      1.07× |
-| npm.json           | incremental | warm    |  0.0557 | 0.0558 |      1.00× |
-| @primer/react.json | full        | cold    | 10.2243 | 7.2745 |      1.41× |
-| @primer/react.json | full        | warm    |  3.8442 | 0.7022 |      5.47× |
-| @primer/react.json | incremental | cold    |  7.8425 | 7.7247 |      1.02× |
-| @primer/react.json | incremental | warm    |  1.5535 | 1.5264 |      1.02× |
-
-The largest fixture has 12,073 versions. A full diff creates two nested arrays per version.
-The incremental diff returns only one new version, so the transfer takes a smaller share of the total time.
+See the [earlier prototype comparison](https://github.com/cnpm/packument/blob/7687b8ba0d35690cace1aa3b30d04c4f32c5ba30/benchmark/transfer/raw.md) for the direct transfer experiment in [#185](https://github.com/cnpm/packument/pull/185).
+The original raw prototype used a single string for all text.

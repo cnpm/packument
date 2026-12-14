@@ -9,6 +9,7 @@ use sonic_rs::{from_slice, from_str, JsonValueTrait, LazyValue};
 
 use crate::index::{self, Doc, Entry, Versions};
 use crate::json;
+use crate::raw_transfer;
 use crate::view;
 
 /// Parse version manifests on the rayon pool above this many bytes.
@@ -275,6 +276,18 @@ impl<'a> Package<'a> {
     #[napi]
     pub fn get_meta_info(&self) -> Result<view::MetaInfo> {
         view::meta_info(self.data, self.doc())
+    }
+
+    // The JS wrapper decodes these private, versioned formats. Keep the public
+    // methods above available for wrappers built against earlier addons.
+    #[napi(skip_typescript, enumerable = false, js_name = "__rawDiffV1")]
+    pub fn raw_diff(&self, keys: Vec<String>) -> Result<raw_transfer::DiffTransfer> {
+        self.diff(keys).map(raw_transfer::diff)
+    }
+
+    #[napi(skip_typescript, enumerable = false, js_name = "__rawVersionsV1")]
+    pub fn raw_versions(&self) -> Result<raw_transfer::VersionsTransfer> {
+        self.versions().map(raw_transfer::versions)
     }
 
     fn doc(&self) -> &Doc {
