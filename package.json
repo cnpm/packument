@@ -55,6 +55,7 @@
     "artifacts": "napi artifacts",
     "prebench": "vp run build",
     "bench": "node benchmark/bench_hot_paths.ts && node benchmark/bench.ts && node benchmark/bench_real_case.ts && node benchmark/bench_memory.ts && vp run bench:gc",
+    "bench:direct-transfer": "node --expose-gc benchmark/transfer/direct.mjs",
     "bench:hot": "node benchmark/bench_hot_paths.ts",
     "bench:raw-transfer": "node --expose-gc benchmark/transfer/raw.mjs",
     "bench:gc": "vp run bench:gc:add_version && vp run bench:gc:get_property_value",
