@@ -289,6 +289,12 @@ node benchmark/bench_hot_paths.ts current.json
 NAPI_RS_NATIVE_LIBRARY_PATH=/absolute/path/baseline.node node benchmark/bench_hot_paths.ts baseline.json
 ```
 
+`benches/index.rs` measures the Rust scanner and index without Node.js, on one thread. On CI, [Seabed](https://github.com/oxc-project/seabed) counts their instructions and estimated cycles and compares each pull request with its base.
+
+```sh
+cargo bench --bench index
+```
+
 [Earlier results for Node.js 20, 22 and 24](https://github.com/cnpm/packument/blob/7a58a268068bc57b3dfb9e7719e58589545ead15/README.md#benchmark) are available for reference.
 
 ## Ability

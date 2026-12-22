@@ -1,0 +1,83 @@
+# Instruction counts and estimated cycles for the Rust core in benches/index.rs, measured with
+# Seabed (https://github.com/oxc-project/seabed). Each benchmark runs once per process under
+# seabed-inscount, then under seabed-valgrind. Seabed compares each PR with its base, comments on
+# the PR and sets a `seabed/amd64` commit status. Pushes to master become the baselines.
+#
+# The Seabed app accepts uploads only from the GitHub owners in its SEABED_ALLOWED_OWNERS setting.
+name: Seabed
+
+permissions: {}
+
+on:
+  push:
+    branches:
+      - master
+    paths:
+      - 'src/**/*.rs'
+      - 'benches/**/*.rs'
+      - '__test__/fixtures/**'
+      - Cargo.toml
+      - Cargo.lock
+      - .github/workflows/seabed.yml
+  pull_request:
+    paths:
+      - 'src/**/*.rs'
+      - 'benches/**/*.rs'
+      - '__test__/fixtures/**'
+      - Cargo.toml
+      - Cargo.lock
+      - .github/workflows/seabed.yml
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  # Keep every master run: it uploads a baseline.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  seabed:
+    name: Seabed
+    # Fork PRs get no OIDC token to upload with, so skip them before building.
+    if: >
+      github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name == github.repository
+    # Seabed's tools are built for the GitHub-hosted Ubuntu 24.04 runners.
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write # Authenticates the Seabed upload.
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+
+      - name: Cache cargo
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: x86_64-unknown-linux-gnu-cargo-ubuntu-24.04-seabed-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Build benchmarks
+        id: build
+        shell: bash
+        run: |
+          # criterion2's `callgrind` feature marks each benchmark's routine, so Seabed counts only the routine.
+          bench=$(cargo build --release --locked --bench index --features criterion2/callgrind --message-format=json \
+            | jq -r 'select(.reason == "compiler-artifact" and .target.kind == ["bench"]) | .executable')
+          [[ -x $bench ]]
+          echo "bench=$bench" >> "$GITHUB_OUTPUT"
+
+      - name: Measure with Seabed
+        uses: oxc-project/seabed/actions/criterion@2fa55e73d6156ce699f4afde07d2b92f94c97718
+        with:
+          benchmarks: ${{ steps.build.outputs.bench }}
+          tools: inscount valgrind
