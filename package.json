@@ -88,7 +88,7 @@
     "fallow": "^3.33.1",
     "npm-run-all2": "^9.0.0",
     "tinybench": "^6.0.0",
-    "tsrs": "0.15.0-ts7.1.0-dev.20260929",
+    "tsrs": "7.1.0",
     "typescript": "^7.0.2",
     "vite": "catalog:",
     "vite-plus": "catalog:"
