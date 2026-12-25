@@ -85,7 +85,7 @@
     "@taplo/cli": "^0.7.0",
     "@ts-rs/wasm": "0.15.0-ts7.1.0-dev.20260929",
     "@types/node": "^26.0.0",
-    "fallow": "^3.33.1",
+    "fallow": "^4.0.0",
     "npm-run-all2": "^9.0.0",
     "tinybench": "^6.0.0",
     "tsrs": "7.1.0",
