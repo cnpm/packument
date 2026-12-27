@@ -153,7 +153,7 @@ jobs:
     name: ${{ matrix.target }}
     # Pull requests skip Windows and macOS: these runners are slow or scarce.
     # Every master build still tests them, and a release needs all of them.
-    if: github.event_name != 'pull_request'
+    if: github.event_name != 'none'
     strategy:
       fail-fast: false
       matrix:
