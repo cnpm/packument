@@ -12,4 +12,8 @@
     "@ts-rs/wasm",
     "tsrs",
   ],
+  "ignoreBinaries": [
+    // GNU time on macOS, from Homebrew. The memory benchmark uses it when it is installed.
+    "gtime",
+  ],
 }
