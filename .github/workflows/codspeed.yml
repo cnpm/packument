@@ -20,6 +20,7 @@ on:
       - Cargo.lock
       - Cargo.toml
       - package.json
+      - tsconfig.json
       - yarn.lock
   workflow_dispatch:
 

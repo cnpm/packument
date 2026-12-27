@@ -8,6 +8,11 @@ inputs:
   components:
     description: Extra rustup components, separated by spaces.
     default: ''
+  update-rust:
+    description: >-
+      "true" installs the latest stable Rust. Otherwise the job uses the stable Rust of the
+      runner image, which can be a few weeks older but needs no download.
+    default: 'false'
   cache:
     description: >-
       Compiled crates: "off", "restore", or "save" (restore, then save on a miss).
@@ -16,6 +21,11 @@ inputs:
   cache-name:
     description: Name of the compiled crates cache. Builds of the same target share "build".
     default: build
+
+outputs:
+  cache-hit:
+    description: Whether "save" found an exact match, so there is nothing new to save.
+    value: ${{ steps.cache.outputs.cache-hit }}
 
 runs:
   using: composite
@@ -26,29 +36,58 @@ runs:
       with:
         run-install: false
         cache: false
-    - name: Install dependencies
+    - name: Setup Zig
+      if: contains(inputs.target, 'musl')
+      uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+      with:
+        version: 0.14.1
+        # The compiled crates cache below contains the Zig cache.
+        use-cache: false
+    - name: Install cargo-zigbuild
+      if: contains(inputs.target, 'musl')
+      uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
+      with:
+        tool: cargo-zigbuild
+    - name: Install dependencies and Rust
       shell: bash
       env:
         TARGET: ${{ inputs.target }}
+        COMPONENTS: ${{ inputs.components }}
+        UPDATE_RUST: ${{ inputs.update-rust }}
       run: |
+        {
+          if [[ "$UPDATE_RUST" == true ]]; then
+            rustup update stable --no-self-update
+            rustup default stable
+          fi
+          rustup target add "$TARGET"
+          for component in $COMPONENTS; do rustup component add "$component"; done
+        } &
+        rust=$!
         if [[ "$TARGET" == *-musl ]]; then
           # The tests also run in an Alpine container.
           vp pm config set --json supportedArchitectures.libc '["current", "musl"]'
         fi
         vp install
-    # The runner images ship the current stable Rust, so nothing is downloaded for the host target.
-    - name: Setup Rust
-      id: rust
+        wait "$rust"
+        rustc -vV
+    - name: Get toolchain versions
+      id: toolchain
+      if: inputs.cache != 'off'
       shell: bash
       env:
         TARGET: ${{ inputs.target }}
-        COMPONENTS: ${{ inputs.components }}
+      # Cargo compiles all crates again when the compiler or the path of the linker changes.
+      # The linker path contains the version of the tool that provides it.
       run: |
-        rustup target add "$TARGET"
-        for component in $COMPONENTS; do rustup component add "$component"; done
-        rustc -vV
-        echo "version=$(rustc -V | cut -d ' ' -f 2,3 | tr -d '(' | tr ' ' '-')" >> "$GITHUB_OUTPUT"
+        if [[ "$TARGET" == *-musl ]]; then
+          linker="zig-$(zig version)-$(cargo-zigbuild --version | tr ' ' '-')"
+        else
+          linker="napi-cross-$(jq -r .version node_modules/@napi-rs/cross-toolchain/package.json)"
+        fi
+        echo "version=rust-$(rustc -V | cut -d ' ' -f 2)-$linker" | tee -a "$GITHUB_OUTPUT"
     - name: Restore and save compiled crates
+      id: cache
       if: inputs.cache == 'save'
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
@@ -56,11 +95,12 @@ runs:
           ~/.cargo/registry/index/
           ~/.cargo/registry/cache/
           ~/.napi-rs
+          .zig-cache/
           target/
-        key: cargo-${{ inputs.cache-name }}-${{ inputs.target }}-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', '.cargo/config.toml') }}
+        key: cargo-${{ inputs.cache-name }}-${{ inputs.target }}-${{ steps.toolchain.outputs.version }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', '.cargo/config.toml') }}
         # After a dependency update, a pull request only compiles what changed.
-        # Scheduled runs start clean, so that old crates don't pile up in the shared cache.
-        restore-keys: ${{ github.event_name == 'pull_request' && format('cargo-{0}-{1}-{2}-', inputs.cache-name, inputs.target, steps.rust.outputs.version) || '' }}
+        # Runs on master start clean, so that old crates don't pile up in the shared cache.
+        restore-keys: ${{ github.event_name == 'pull_request' && format('cargo-{0}-{1}-{2}-', inputs.cache-name, inputs.target, steps.toolchain.outputs.version) || '' }}
     - name: Restore compiled crates
       if: inputs.cache == 'restore'
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -69,7 +109,8 @@ runs:
           ~/.cargo/registry/index/
           ~/.cargo/registry/cache/
           ~/.napi-rs
+          .zig-cache/
           target/
-        key: cargo-${{ inputs.cache-name }}-${{ inputs.target }}-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', '.cargo/config.toml') }}
+        key: cargo-${{ inputs.cache-name }}-${{ inputs.target }}-${{ steps.toolchain.outputs.version }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', '.cargo/config.toml') }}
         restore-keys: |
-          cargo-${{ inputs.cache-name }}-${{ inputs.target }}-${{ steps.rust.outputs.version }}-
+          cargo-${{ inputs.cache-name }}-${{ inputs.target }}-${{ steps.toolchain.outputs.version }}-

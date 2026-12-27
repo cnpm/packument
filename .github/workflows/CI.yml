@@ -20,12 +20,9 @@ env:
   merge_group:
   # Run all platforms for a branch before it is merged.
   workflow_dispatch:
-  # Compile the crates that pull requests reuse. GitHub deletes caches after 7 days without use.
-  schedule:
-    - cron: '17 1 * * *'
 
 concurrency:
-  # The event keeps a scheduled run from cancelling the master build of the same commit.
+  # The event keeps a manual run from cancelling the master build of the same commit.
   group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.sha }}
   cancel-in-progress: ${{ github.ref_name != 'main' }}
 
@@ -54,6 +51,8 @@ jobs:
         uses: $/.github/actions/setup
         with:
           components: clippy rustfmt
+          # New Clippy lints then fail in the pull request, not later on master.
+          update-rust: true
           # Master builds can publish packages, so they must not restore CI caches.
           cache: ${{ github.event_name == 'push' && 'off' || 'save' }}
           cache-name: lint
@@ -116,21 +115,24 @@ jobs:
         uses: $/.github/actions/setup
         with:
           target: ${{ matrix.target }}
+          # Releases use the latest Rust. Pull requests skip the download.
+          update-rust: ${{ github.event_name != 'pull_request' }}
           cache: ${{ github.event_name == 'push' && 'off' || 'save' }}
-      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
-        if: ${{ contains(matrix.target, 'musl') }}
-        with:
-          version: 0.14.1
-          use-cache: ${{ github.event_name != 'push' }}
-      - name: Install cargo-zigbuild
-        uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
-        if: ${{ contains(matrix.target, 'musl') }}
-        with:
-          tool: cargo-zigbuild
       - name: Build
         env:
           ARGS: ${{ matrix.args }}
         run: vp run build --target "$TARGET" $ARGS
+      # Before the tests, so that they can't change the published file.
+      - name: Upload artifact
+        if: github.event_name == 'push'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bindings-${{ matrix.target }}
+          path: ${{ env.APP_NAME }}.*.node
+          if-no-files-found: error
+      - name: Restore the committed loader
+        # The build writes a new index.js, but the package contains the committed one.
+        run: git checkout -- index.js index.d.ts
       - name: Build JavaScript and declarations
         run: vp pack
       - name: Test bindings
@@ -147,18 +149,11 @@ jobs:
             --volume "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" \
             --workdir "$GITHUB_WORKSPACE" \
             --entrypoint node "$DOCKER_IMAGE" scripts/test-consumer.mjs
-      - name: Upload artifact
-        if: github.event_name == 'push'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: bindings-${{ matrix.target }}
-          path: ${{ env.APP_NAME }}.*.node
-          if-no-files-found: error
   desktop:
     name: ${{ matrix.target }}
     # Pull requests skip Windows and macOS: these runners are slow or scarce.
     # Every master build still tests them, and a release needs all of them.
-    if: github.event_name != 'pull_request' && github.event_name != 'schedule'
+    if: github.event_name != 'pull_request'
     strategy:
       fail-fast: false
       matrix:
@@ -182,15 +177,11 @@ jobs:
         uses: $/.github/actions/setup
         with:
           target: ${{ matrix.target }}
+          update-rust: true
       - name: Build
         shell: bash
         run: vp run build --target "$TARGET"
-      - name: Build JavaScript and declarations
-        run: vp pack
-      - name: Test bindings
-        run: vp test
-      - name: Test package consumer
-        run: node scripts/test-consumer.mjs
+      # Before the tests, so that they can't change the published file.
       - name: Upload artifact
         if: github.event_name == 'push'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -198,6 +189,15 @@ jobs:
           name: bindings-${{ matrix.target }}
           path: ${{ env.APP_NAME }}.*.node
           if-no-files-found: error
+      - name: Restore the committed loader
+        # The build writes a new index.js, but the package contains the committed one.
+        run: git checkout -- index.js index.d.ts
+      - name: Build JavaScript and declarations
+        run: vp pack
+      - name: Test bindings
+        run: vp test
+      - name: Test package consumer
+        run: node scripts/test-consumer.mjs
   publish:
     name: Publish
     if: github.event_name == 'push' && github.ref == 'refs/heads/master'

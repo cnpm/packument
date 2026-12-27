@@ -22,6 +22,7 @@ on:
       - Cargo.lock
       - Cargo.toml
       - package.json
+      - tsconfig.json
       - yarn.lock
 
 concurrency:
@@ -61,9 +62,11 @@ jobs:
         env:
           NAME: ${{ matrix.name }}
           SCRIPTS: ${{ matrix.scripts }}
+          MEMORY_BENCHMARK_RUNS: 3
         run: |
           for script in $SCRIPTS; do vp run "$script"; done 2>&1 | tee "$NAME.txt"
       - name: Upload results
+        if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: benchmark-${{ matrix.name }}
@@ -73,6 +76,8 @@ jobs:
   comment:
     name: Comment
     needs: benchmark
+    # Also show the output of a failed benchmark.
+    if: ${{ !cancelled() }}
     permissions:
       pull-requests: write
     runs-on: ubuntu-latest

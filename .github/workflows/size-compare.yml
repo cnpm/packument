@@ -39,7 +39,9 @@ jobs:
         with:
           cache: restore
       - name: Build
-        run: vp run build --target x86_64-unknown-linux-gnu --use-napi-cross
+        run: |
+          vp run build --target x86_64-unknown-linux-gnu --use-napi-cross
+          rustc -V > rustc.txt
       - name: Get file sizes
         id: pr-size
         run: |
@@ -58,6 +60,7 @@ jobs:
           name: pr-bindings
           path: |
             ${{ env.APP_NAME }}.*.node
+            rustc.txt
           if-no-files-found: error
 
   build-base:
@@ -73,13 +76,16 @@ jobs:
         with:
           cache: restore
       - name: Build
-        run: vp run build --target x86_64-unknown-linux-gnu --use-napi-cross
+        run: |
+          vp run build --target x86_64-unknown-linux-gnu --use-napi-cross
+          rustc -V > rustc.txt
       - name: Upload Base artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: base-bindings
           path: |
             ${{ env.APP_NAME }}.*.node
+            rustc.txt
           if-no-files-found: error
 
   compare-size:
@@ -196,6 +202,11 @@ jobs:
           echo "**Total:** ${total_base_kb} KB → ${total_pr_kb} KB (${total_diff_str}, ${total_pct_str})" >> comment.md
           echo "" >> comment.md
           echo "_Compared using x86_64-unknown-linux-gnu target_" >> comment.md
+          if ! cmp -s base/rustc.txt pr/rustc.txt; then
+            # The two jobs can get different versions of the runner image.
+            echo "" >> comment.md
+            echo "⚠️ The compilers differ: base $(cat base/rustc.txt), PR $(cat pr/rustc.txt)" >> comment.md
+          fi
 
           cat comment.md
           cat comment.md >> $GITHUB_STEP_SUMMARY

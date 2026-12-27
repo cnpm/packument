@@ -1,0 +1,85 @@
+name: Cache
+# Compiles the crates that pull requests reuse. A pull request can only read caches from its own
+# runs and from master, and CI on master uses no cache because it can publish packages.
+# This is a separate workflow because GitHub can disable a scheduled workflow in a quiet repository.
+permissions:
+  contents: read
+env:
+  DEBUG: napi:*
+  CARGO_INCREMENTAL: '1'
+on:
+  schedule:
+    # Every day, because the runner images get new Rust versions and GitHub deletes unused caches.
+    - cron: '17 1 * * *'
+  push:
+    branches:
+      - master
+    paths:
+      - '.cargo/**'
+      - '.github/actions/setup/**'
+      - '.github/workflows/cache.yml'
+      - Cargo.lock
+      - Cargo.toml
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            host: ubuntu-latest
+            args: --use-napi-cross
+          - target: x86_64-unknown-linux-musl
+            host: ubuntu-latest
+            args: -x
+          - target: aarch64-unknown-linux-gnu
+            host: ubuntu-24.04-arm
+            args: --use-napi-cross
+          - target: aarch64-unknown-linux-musl
+            host: ubuntu-24.04-arm
+            args: -x
+    runs-on: ${{ matrix.host }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Setup
+        id: setup
+        uses: $/.github/actions/setup
+        with:
+          target: ${{ matrix.target }}
+          cache: save
+      - name: Build
+        if: steps.setup.outputs.cache-hit != 'true'
+        env:
+          TARGET: ${{ matrix.target }}
+          ARGS: ${{ matrix.args }}
+        run: vp run build --target "$TARGET" $ARGS
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Setup
+        id: setup
+        uses: $/.github/actions/setup
+        with:
+          components: clippy rustfmt
+          update-rust: true
+          cache: save
+          cache-name: lint
+      - name: Clippy
+        if: steps.setup.outputs.cache-hit != 'true'
+        run: cargo clippy
+      - name: Compile the Rust unit tests
+        if: steps.setup.outputs.cache-hit != 'true'
+        run: cargo test --locked --lib --no-run
