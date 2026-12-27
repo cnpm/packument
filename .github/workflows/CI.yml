@@ -229,10 +229,11 @@ jobs:
         shell: bash
       - name: Publish
         run: |
-          if git log -1 --pretty=%B | grep "^[0-9]\+\.[0-9]\+\.[0-9]\+$";
+          # Read the subject only: the body can hold release notes with versions of dependencies.
+          if git log -1 --pretty=%s | grep "^[0-9]\+\.[0-9]\+\.[0-9]\+$";
           then
             npm publish --access public
-          elif git log -1 --pretty=%B | grep "^[0-9]\+\.[0-9]\+\.[0-9]\+";
+          elif git log -1 --pretty=%s | grep "^[0-9]\+\.[0-9]\+\.[0-9]\+";
           then
             npm publish --tag next --access public
           else
