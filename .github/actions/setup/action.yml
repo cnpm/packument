@@ -1,0 +1,75 @@
+name: Setup
+description: Install Vite+, the project dependencies and Rust, and optionally reuse compiled crates.
+
+inputs:
+  target:
+    description: Rust target to build.
+    default: x86_64-unknown-linux-gnu
+  components:
+    description: Extra rustup components, separated by spaces.
+    default: ''
+  cache:
+    description: >-
+      Compiled crates: "off", "restore", or "save" (restore, then save on a miss).
+      Jobs that can publish packages must use "off".
+    default: 'off'
+  cache-name:
+    description: Name of the compiled crates cache. Builds of the same target share "build".
+    default: build
+
+runs:
+  using: composite
+  steps:
+    # No dependency cache: yarn downloads the packages faster than the cache restores.
+    - name: Setup Vite+
+      uses: voidzero-dev/setup-vp@f73b5bad028718b08aaee25279c97aecd73644b3 # v1.23.2
+      with:
+        run-install: false
+        cache: false
+    - name: Install dependencies
+      shell: bash
+      env:
+        TARGET: ${{ inputs.target }}
+      run: |
+        if [[ "$TARGET" == *-musl ]]; then
+          # The tests also run in an Alpine container.
+          vp pm config set --json supportedArchitectures.libc '["current", "musl"]'
+        fi
+        vp install
+    # The runner images ship the current stable Rust, so nothing is downloaded for the host target.
+    - name: Setup Rust
+      id: rust
+      shell: bash
+      env:
+        TARGET: ${{ inputs.target }}
+        COMPONENTS: ${{ inputs.components }}
+      run: |
+        rustup target add "$TARGET"
+        for component in $COMPONENTS; do rustup component add "$component"; done
+        rustc -vV
+        echo "version=$(rustc -V | cut -d ' ' -f 2,3 | tr -d '(' | tr ' ' '-')" >> "$GITHUB_OUTPUT"
+    - name: Restore and save compiled crates
+      if: inputs.cache == 'save'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ~/.cargo/registry/index/
+          ~/.cargo/registry/cache/
+          ~/.napi-rs
+          target/
+        key: cargo-${{ inputs.cache-name }}-${{ inputs.target }}-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', '.cargo/config.toml') }}
+        # After a dependency update, a pull request only compiles what changed.
+        # Scheduled runs start clean, so that old crates don't pile up in the shared cache.
+        restore-keys: ${{ github.event_name == 'pull_request' && format('cargo-{0}-{1}-{2}-', inputs.cache-name, inputs.target, steps.rust.outputs.version) || '' }}
+    - name: Restore compiled crates
+      if: inputs.cache == 'restore'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ~/.cargo/registry/index/
+          ~/.cargo/registry/cache/
+          ~/.napi-rs
+          target/
+        key: cargo-${{ inputs.cache-name }}-${{ inputs.target }}-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', '.cargo/config.toml') }}
+        restore-keys: |
+          cargo-${{ inputs.cache-name }}-${{ inputs.target }}-${{ steps.rust.outputs.version }}-

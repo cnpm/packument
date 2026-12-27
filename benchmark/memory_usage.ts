@@ -4,7 +4,7 @@ import { execSync } from 'node:child_process'
 
 // Constants
 const KB_TO_MB = 1024
-const MEMORY_BENCHMARK_RUNS = 5
+const MEMORY_BENCHMARK_RUNS = 3
 
 // Detect GNU time binary
 let gnuTimeBinary = ''

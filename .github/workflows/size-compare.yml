@@ -7,12 +7,20 @@ env:
   CARGO_INCREMENTAL: '1'
 on:
   pull_request:
-    paths-ignore:
-      - '**/*.md'
-      - LICENSE
-      - '**/*.gitignore'
-      - .editorconfig
-      - docs/**
+    paths:
+      - 'src/**'
+      - 'js/**'
+      - 'scripts/**'
+      - '.cargo/**'
+      - '.github/actions/setup/**'
+      - '.github/workflows/size-compare.yml'
+      - .node-version
+      - .yarnrc.yml
+      - build.rs
+      - Cargo.lock
+      - Cargo.toml
+      - package.json
+      - yarn.lock
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
@@ -26,26 +34,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Setup Vite+
-        uses: voidzero-dev/setup-vp@f73b5bad028718b08aaee25279c97aecd73644b3 # v1.23.2
+      - name: Setup
+        uses: $/.github/actions/setup
         with:
-          cache: true
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-        with:
-          toolchain: stable
-          targets: x86_64-unknown-linux-gnu
-      - name: Cache cargo
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            ~/.napi-rs
-            .cargo-cache
-            target/
-          key: x86_64-unknown-linux-gnu-cargo-ubuntu-latest-size-compare-${{ hashFiles('**/Cargo.lock') }}
+          cache: restore
       - name: Build
         run: vp run build --target x86_64-unknown-linux-gnu --use-napi-cross
       - name: Get file sizes
@@ -76,26 +68,10 @@ jobs:
         with:
           persist-credentials: false
           ref: ${{ github.event.pull_request.base.sha }}
-      - name: Setup Vite+
-        uses: voidzero-dev/setup-vp@f73b5bad028718b08aaee25279c97aecd73644b3 # v1.23.2
+      - name: Setup
+        uses: $/.github/actions/setup
         with:
-          cache: true
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-        with:
-          toolchain: stable
-          targets: x86_64-unknown-linux-gnu
-      - name: Cache cargo
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            ~/.napi-rs
-            .cargo-cache
-            target/
-          key: x86_64-unknown-linux-gnu-cargo-ubuntu-latest-size-compare-base-${{ hashFiles('**/Cargo.lock') }}
+          cache: restore
       - name: Build
         run: vp run build --target x86_64-unknown-linux-gnu --use-napi-cross
       - name: Upload Base artifacts

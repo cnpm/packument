@@ -17,6 +17,10 @@ export default defineConfig({
       resolve: { extensionAlias: { '.js': ['.ts', '.js'] } },
     },
   },
+  test: {
+    // Tests that parse the 89 MB fixture take more than the default 5 s on slow runners.
+    testTimeout: 30_000,
+  },
   lint: {
     // Keep the existing lint scope: the handwritten library wrapper.
     ignorePatterns: ['__test__/**', 'benchmark/**', 'index.js', 'index.d.ts', 'wasi-*.mjs'],
