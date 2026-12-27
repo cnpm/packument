@@ -1,19 +1,29 @@
 name: Benchmark
 permissions:
   contents: read
-  pull-requests: write
 env:
   DEBUG: napi:*
   APP_NAME: packument
   CARGO_INCREMENTAL: '1'
 on:
   pull_request:
-    paths-ignore:
-      - '**/*.md'
-      - LICENSE
-      - '**/*.gitignore'
-      - .editorconfig
-      - docs/**
+    paths:
+      - 'src/**'
+      - 'js/**'
+      - 'scripts/**'
+      - 'benchmark/**'
+      - '__test__/fixtures/**'
+      - '.cargo/**'
+      - '.github/actions/setup/**'
+      - '.github/workflows/benchmark.yml'
+      - .node-version
+      - .yarnrc.yml
+      - build.rs
+      - Cargo.lock
+      - Cargo.toml
+      - package.json
+      - tsconfig.json
+      - yarn.lock
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
@@ -21,52 +31,79 @@ concurrency:
 
 jobs:
   benchmark:
-    name: Run Benchmark
+    name: Benchmark ${{ matrix.name }}
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # The number keeps the parts of the comment in order.
+        include:
+          - name: 1-hot-paths
+            scripts: bench:hot bench:gc
+          - name: 2-fields
+            scripts: bench:fields
+          - name: 3-real-case
+            scripts: bench:real-case
+          - name: 4-memory
+            scripts: bench:memory
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Setup Vite+
-        uses: voidzero-dev/setup-vp@f73b5bad028718b08aaee25279c97aecd73644b3 # v1.23.2
+      - name: Setup
+        uses: $/.github/actions/setup
         with:
-          cache: true
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-        with:
-          toolchain: stable
-          targets: x86_64-unknown-linux-gnu
-      - name: Cache cargo
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            ~/.napi-rs
-            .cargo-cache
-            target/
-          key: x86_64-unknown-linux-gnu-cargo-ubuntu-latest-benchmark-${{ hashFiles('**/Cargo.lock') }}
+          cache: restore
       - name: Build
         run: vp run build --target x86_64-unknown-linux-gnu --use-napi-cross
-      - name: Run benchmarks and create comment
+      - name: Run benchmarks
+        # With pipefail, so that a failed benchmark fails the job.
+        shell: bash
+        env:
+          NAME: ${{ matrix.name }}
+          SCRIPTS: ${{ matrix.scripts }}
+          MEMORY_BENCHMARK_RUNS: 3
         run: |
-          echo "Running benchmarks..."
-          vp run bench 2>&1 | tee benchmark-output.txt
+          for script in $SCRIPTS; do vp run "$script"; done 2>&1 | tee "$NAME.txt"
+      - name: Upload results
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: benchmark-${{ matrix.name }}
+          path: ${{ matrix.name }}.txt
+          if-no-files-found: error
 
-          echo "## ⚡ Benchmark Results" >> comment.md
-          echo "" >> comment.md
-          echo "<details>" >> comment.md
-          echo "<summary>Click to expand benchmark output</summary>" >> comment.md
-          echo "" >> comment.md
-          echo '```' >> comment.md
-          cat benchmark-output.txt >> comment.md
-          echo '```' >> comment.md
-          echo "" >> comment.md
-          echo "</details>" >> comment.md
-          echo "" >> comment.md
-          echo "_Benchmark ran on x86_64-unknown-linux-gnu target_" >> comment.md
-          cat comment.md >> $GITHUB_STEP_SUMMARY
+  comment:
+    name: Comment
+    needs: benchmark
+    # Also show the output of a failed benchmark.
+    if: ${{ !cancelled() }}
+    permissions:
+      pull-requests: write
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download results
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: benchmark-*
+          merge-multiple: true
+      - name: Create comment
+        run: |
+          {
+            echo "## ⚡ Benchmark Results"
+            echo ""
+            echo "<details>"
+            echo "<summary>Click to expand benchmark output</summary>"
+            echo ""
+            echo '```'
+            cat [0-9]-*.txt
+            echo '```'
+            echo ""
+            echo "</details>"
+            echo ""
+            echo "_Benchmark ran on x86_64-unknown-linux-gnu target_"
+          } > comment.md
+          cat comment.md >> "$GITHUB_STEP_SUMMARY"
       - name: Find existing comment
         uses: peter-evans/find-comment@b30e6a3c0ed37e7c023ccd3f1db5c6c0b0c23aad # v4.0.0
         id: find-comment

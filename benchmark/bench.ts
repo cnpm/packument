@@ -208,7 +208,8 @@ function addVersionWithSonicJSONParse(data: Buffer): Uint8Array {
 //   SonicJSONParseReadmeJSONBufferWithPosition(bigReadmeData).length,
 // )
 
-b = withCodSpeed(new Bench())
+// The defaults run every task at least 80 times, which takes minutes for JSON.parse on 89 MB.
+b = withCodSpeed(new Bench({ time: 500, iterations: 16, warmupTime: 100, warmupIterations: 2 }))
 b.add('JSONParse small data readme string (117KB)', () => {
   JSONParseReadme(smallData)
 })

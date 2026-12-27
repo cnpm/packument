@@ -307,6 +307,8 @@ Run `yarn test:consumer` to check the public package entry. `vp check` checks th
 ### CI
 
 GitHub Actions builds and tests native bindings on macOS, Linux, and Windows.
+Pull requests run only the Linux targets. Every push to `master` runs all platforms, and a release needs all of them to pass.
+To test a branch on all platforms before merging it, run the CI workflow on that branch from the Actions tab.
 `setup-vp` reads the Vite+ version from the project catalog and the Node.js version from `.node-version`.
 Vitest, package consumer checks, and Linux Docker images use that Node.js version.
 The published library continues to support Node.js 20 and later.

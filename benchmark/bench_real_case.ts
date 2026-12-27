@@ -96,7 +96,8 @@ verify(smallData, 'small')
 verify(largeData, 'large')
 verify(superLargeData, 'super large')
 
-const b = withCodSpeed(new Bench())
+// The defaults run every task at least 80 times, which takes minutes for JSON.parse on 89 MB.
+const b = withCodSpeed(new Bench({ time: 500, iterations: 16, warmupTime: 100, warmupIterations: 2 }))
 
 b.add('JSON.parse all fields (117KB)', () => {
   jsonParseAllFields(smallData)
@@ -146,10 +147,13 @@ const memBenchmarks = [
   { method: 'SonicMetaInfo', size: '89M', file: '@primer/react.json' },
 ]
 
-await runMemoryBenchmarks(
-  memBenchmarks.map(({ method, size, file }) => ({
-    name: `${method} all fields (${size})`,
-    command: `${runner} ${workerScript} ${method} ${file}`,
-    prepare: '',
-  })),
-)
+// CodSpeed only collects the timings above.
+if (!process.env.CODSPEED_ENV) {
+  await runMemoryBenchmarks(
+    memBenchmarks.map(({ method, size, file }) => ({
+      name: `${method} all fields (${size})`,
+      command: `${runner} ${workerScript} ${method} ${file}`,
+      prepare: '',
+    })),
+  )
+}

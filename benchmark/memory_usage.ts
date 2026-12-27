@@ -4,7 +4,7 @@ import { execSync } from 'node:child_process'
 
 // Constants
 const KB_TO_MB = 1024
-const MEMORY_BENCHMARK_RUNS = 5
+const MEMORY_BENCHMARK_RUNS = Number(process.env.MEMORY_BENCHMARK_RUNS ?? 5)
 
 // Detect GNU time binary
 let gnuTimeBinary = ''
@@ -44,16 +44,18 @@ async function measureMemory(name: string, command: string, prepareCmd: string, 
         return null
       }
       const escapedCommand = command.replace(/'/g, "'\\''")
-      const output = execSync(`${gnuTimeBinary} -f '%M' sh -c '${escapedCommand}' 2>&1 | tail -1`, {
+      // GNU time writes its result to stderr as the last line and returns the exit code of the command.
+      const output = execSync(`${gnuTimeBinary} -f '%M' sh -c '${escapedCommand}' 2>&1 >/dev/null`, {
         encoding: 'utf8',
         stdio: 'pipe',
       })
-      const memKB = Number.parseInt(output.trim(), 10)
+      const memKB = Number.parseInt(output.trim().split('\n').at(-1) ?? '', 10)
       if (!isNaN(memKB)) {
         measurements.push(memKB)
       }
     } catch (e) {
-      // Continue on error
+      // Continue on error, but report the failure at the end.
+      process.exitCode = 1
       console.error(`Error running command: ${command}`)
       console.error(e)
     }
