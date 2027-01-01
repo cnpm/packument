@@ -32,7 +32,7 @@ runs:
   steps:
     # No dependency cache: yarn downloads the packages faster than the cache restores.
     - name: Setup Vite+
-      uses: voidzero-dev/setup-vp@f73b5bad028718b08aaee25279c97aecd73644b3 # v1.23.2
+      uses: voidzero-dev/setup-vp@4cbb64a53e7dfdd97c7d96a8ba859a70b38ed060 # v1.23.3
       with:
         run-install: false
         cache: false
@@ -45,7 +45,7 @@ runs:
         use-cache: false
     - name: Install cargo-zigbuild
       if: contains(inputs.target, 'musl')
-      uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
+      uses: taiki-e/install-action@81b89d44df846439960c6ad4e5581e1a72ab5ba7 # v2.91.16
       with:
         tool: cargo-zigbuild
     - name: Install dependencies and Rust
